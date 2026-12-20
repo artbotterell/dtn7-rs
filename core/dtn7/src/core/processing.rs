@@ -185,7 +185,19 @@ fn is_known_block_type(block_type: CanonicalBlockType) -> bool {
 }
 
 // handle received/incoming bundles.
-pub async fn receive(mut bndl: Bundle) -> Result<()> {
+pub async fn receive(bndl: Bundle) -> Result<()> {
+    if let Some(bp) = receive_store(bndl).await? {
+        if let Err(err) = dispatch(bp).await {
+            warn!("Dispatching failed: {}", err);
+        }
+    }
+    Ok(())
+}
+
+/// The part of `receive` up to storing the bundle. Returns the BundlePack to dispatch, or None
+/// if there is nothing to dispatch (already known, or deleted under policy). Once this returns
+/// Ok, dtnd is responsible for the bundle.
+pub async fn receive_store(mut bndl: Bundle) -> Result<Option<BundlePack>> {
     if let Err(err) = validate_bundle(&bndl) {
         STATS.lock().broken += 1;
         return Err(err);
@@ -202,7 +214,7 @@ pub async fn receive(mut bndl: Bundle) -> Result<()> {
 
         // bundleDeletion is _not_ called because this would delete the already
         // stored BundlePack.
-        return Ok(());
+        return Ok(None);
     }
 
     let mut bp = BundlePack::from(&bndl);
@@ -248,7 +260,7 @@ pub async fn receive(mut bndl: Bundle) -> Result<()> {
                 cb.block_type
             );
             delete(bp, BLOCK_UNINTELLIGIBLE).await?;
-            return Ok(());
+            return Ok(None);
         }
         if flags.contains(BlockControlFlags::BLOCK_REMOVE) {
             info!(
@@ -268,15 +280,12 @@ pub async fn receive(mut bndl: Bundle) -> Result<()> {
     if let Verdict::Drop(reason) = bpsec::enforce(ProcessingStep::Receive, &mut bndl) {
         info!("Bundle violates the security policy: {}", bp.id());
         delete(bp, reason).await?;
-        return Ok(());
+        return Ok(None);
     }
     if let Err(err) = store_push_bundle(&bndl) {
         bail!("error adding received bundle: {} {}", bndl.id(), err);
     }
-    if let Err(err) = dispatch(bp).await {
-        warn!("Dispatching failed: {}", err);
-    }
-    Ok(())
+    Ok(Some(bp))
 }
 
 // handle the dispatching of received bundles.

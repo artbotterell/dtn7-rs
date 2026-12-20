@@ -98,6 +98,7 @@ impl Client {
                 port: self.ecla_port,
                 transfer_results: false,
                 transfer_timeout: None,
+                forward_acks: false,
             })))
             .await
         {

@@ -1,4 +1,4 @@
-use super::{Beacon, Connector, ForwardData, Packet};
+use super::{Beacon, Connector, ForwardData, ForwardDataResultPacket, Packet};
 use crate::cla::ecla::tcp::TCPConnector;
 use crate::cla::ecla::ws::WebsocketConnector;
 use crate::cla::ecla::{ConnectorEnum, Error, Registered};
@@ -68,6 +68,8 @@ struct Module {
     transfer_results: bool,
     /// How long to wait for a transfer result before treating the transfer as failed.
     transfer_timeout: Duration,
+    /// Specifies if the Module wants a ForwardDataResult for each ForwardData (see `Register::forward_acks`).
+    forward_acks: bool,
 }
 
 /// Generates a beacon packet that contains advertisement information about this dtnd instance.
@@ -123,6 +125,17 @@ async fn announcer() {
     }
 }
 
+/// Sends a ForwardDataResult to a Module. Takes only the connector lock, so it is safe to call
+/// with no lock held.
+fn send_forward_result((connector_name, addr, bundle_id): (String, String, String), accepted: bool) {
+    if let Some(connector) = CONNECTORS_MAP.lock().unwrap().get_mut(connector_name.as_str()) {
+        connector.send_packet(
+            addr.as_str(),
+            &Packet::ForwardDataResult(ForwardDataResultPacket { bundle_id, accepted }),
+        );
+    }
+}
+
 /// Handles packets from a connector
 pub fn handle_packet(connector_name: String, addr: String, packet: Packet) {
     let mut module_map = MODULE_MAP.lock().unwrap();
@@ -168,6 +181,7 @@ pub fn handle_packet(connector_name: String, addr: String, packet: Packet) {
                     me.name = ident.name;
                     me.state = ModuleState::Active;
                     me.transfer_results = ident.transfer_results;
+                    me.forward_acks = ident.forward_acks;
                     me.transfer_timeout = Duration::from_secs(
                         ident.transfer_timeout.unwrap_or(DEFAULT_TRANSFER_TIMEOUT_S),
                     );
@@ -215,14 +229,31 @@ pub fn handle_packet(connector_name: String, addr: String, packet: Packet) {
         ModuleState::Active => match packet {
             // We got a new Bundle Packet that needs to be parsed and processed.
             Packet::ForwardData(fwd) => {
-                if let Ok(bndl) = Bundle::try_from(fwd.data) {
-                    info!("Received bundle: {} from {}", bndl.id(), me.name);
-                    {
+                let ack = me.forward_acks.then(|| (connector_name.clone(), addr.clone(), fwd.bundle_id.clone()));
+                match Bundle::try_from(fwd.data) {
+                    Ok(bndl) => {
+                        info!("Received bundle: {} from {}", bndl.id(), me.name);
                         tokio::spawn(async move {
-                            if let Err(err) = crate::core::processing::receive(bndl).await {
-                                error!("Failed to process bundle: {}", err);
+                            let stored = crate::core::processing::receive_store(bndl).await;
+                            if let Some(ack) = ack {
+                                send_forward_result(ack, stored.is_ok());
+                            }
+                            match stored {
+                                Ok(Some(bp)) => {
+                                    if let Err(err) = crate::core::processing::dispatch(bp).await {
+                                        warn!("Dispatching failed: {}", err);
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => error!("Failed to process bundle: {}", err),
                             }
                         });
+                    }
+                    Err(_) => {
+                        warn!("Could not parse bundle from {}", me.name);
+                        if let Some(ack) = ack {
+                            send_forward_result(ack, false);
+                        }
                     }
                 }
             }
@@ -292,6 +323,7 @@ pub fn handle_connect(connector_name: String, from: String) {
             enable_beacon: true,
             transfer_results: false,
             transfer_timeout: Duration::from_secs(DEFAULT_TRANSFER_TIMEOUT_S),
+            forward_acks: false,
         },
     );
 }

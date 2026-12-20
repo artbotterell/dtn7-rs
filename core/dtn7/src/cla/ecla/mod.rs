@@ -65,6 +65,19 @@ pub enum Packet {
     /// Outcome of a transfer that dtnd handed to the Module with ForwardData. Only used by
     /// Modules that registered with `transfer_results`.
     TransferResult(TransferResultPacket),
+    /// dtnd's answer to a ForwardData packet from the Module: whether dtnd took the bundle.
+    /// Only sent to Modules that registered with `forward_acks`.
+    ForwardDataResult(ForwardDataResultPacket),
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct ForwardDataResultPacket {
+    /// The `bundle_id` field of the ForwardData packet this answers, as the Module sent it.
+    pub bundle_id: String,
+    /// True if dtnd is now responsible for the bundle: it was stored, was already held, or was
+    /// deleted under dtnd's own policy. False if it could not be parsed, failed validation or
+    /// could not be stored; the Module may then keep it and try again.
+    pub accepted: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -122,6 +135,11 @@ pub struct Register {
     /// Defaults to 300 when `transfer_results` is set.
     #[serde(default)]
     pub transfer_timeout: Option<u64>,
+    /// If true, dtnd answers every ForwardData from the Module with a ForwardDataResult once the
+    /// bundle is stored (before it is dispatched onward). The Module should put a unique token
+    /// in ForwardData's `bundle_id` to match the answers. If false (the default), dtnd sends none.
+    #[serde(default)]
+    pub forward_acks: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
