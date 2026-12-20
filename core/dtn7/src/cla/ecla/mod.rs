@@ -62,6 +62,19 @@ pub enum Packet {
     Registered(Registered),
     /// Packet that contains a error message if a error happens.
     Error(Error),
+    /// Outcome of a transfer that dtnd handed to the Module with ForwardData. Only used by
+    /// Modules that registered with `transfer_results`.
+    TransferResult(TransferResultPacket),
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct TransferResultPacket {
+    /// Bundle ID from the ForwardData packet this result is for.
+    pub bundle_id: String,
+    /// Destination from the ForwardData packet this result is for.
+    pub dst: String,
+    /// Whether the bundle reached the destination in the transportation layer.
+    pub success: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -98,6 +111,17 @@ pub struct Register {
     ///
     /// Example: For mtcp this would be the listening port on which it accepts connections and data.
     pub port: Option<u16>,
+    /// If true, the Module reports the outcome of every ForwardData it gets from dtnd with a
+    /// TransferResult packet, and dtnd treats the transfer as done only when that arrives.
+    /// A transfer with no result is treated as failed after `transfer_timeout` or when the
+    /// Module disconnects. If false (the default), a transfer counts as successful once it
+    /// is handed to the Module.
+    #[serde(default)]
+    pub transfer_results: bool,
+    /// Seconds dtnd waits for a TransferResult before treating the transfer as failed.
+    /// Defaults to 300 when `transfer_results` is set.
+    #[serde(default)]
+    pub transfer_timeout: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

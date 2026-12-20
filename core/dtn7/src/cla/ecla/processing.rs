@@ -12,24 +12,39 @@ use crate::{cla_names, CLAS, DTNCORE};
 use crate::{lazy_static, RoutingNotifcation};
 use crate::{peers_add, DtnPeer};
 use bp7::{Bundle, ByteBuffer};
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use std::collections::HashMap;
 use std::convert::TryFrom;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::oneshot;
 use tokio::time::interval;
 
 /// Specifies the maximum length for a name of ECLA modules.
 const ECLA_NAME_MAX_LEN: usize = 64;
 
+/// Default seconds to wait for a TransferResult from a module that registered with `transfer_results`.
+const DEFAULT_TRANSFER_TIMEOUT_S: u64 = 300;
+
 type ModuleMap = Arc<Mutex<HashMap<String, Module>>>;
 type LayerMap = Arc<Mutex<HashMap<String, ConnectorEnum>>>;
+/// (module address, bundle id, destination)
+type PendingKey = (String, String, String);
+/// Transfers waiting for a TransferResult: a sequence number (so a timeout only fails the
+/// transfer it was started for) and the reply channel back to the CLA sender task.
+type PendingMap = Arc<Mutex<HashMap<PendingKey, (u64, oneshot::Sender<TransferResult>)>>>;
 
 lazy_static! {
     /// Tracks the registered connectors over which clients can connect to dtnd (e.g. WebSocket or TCP).
     static ref CONNECTORS_MAP: LayerMap = LayerMap::new(Mutex::new(HashMap::new()));
     /// Tracks the registered modules that are connected over a connector.
     static ref MODULE_MAP: ModuleMap = ModuleMap::new(Mutex::new(HashMap::new()));
+    /// Tracks transfers handed to modules that report transfer results.
+    static ref PENDING: PendingMap = PendingMap::new(Mutex::new(HashMap::new()));
 }
+
+static NEXT_PENDING: AtomicU64 = AtomicU64::new(0);
 
 /// Represents in which state the Module connection is.
 enum ModuleState {
@@ -49,6 +64,10 @@ struct Module {
     connector: String,
     /// Specifies if the Module requested the optional service discovery to be enabled.
     enable_beacon: bool,
+    /// Specifies if the Module reports transfer results (see `Register::transfer_results`).
+    transfer_results: bool,
+    /// How long to wait for a transfer result before treating the transfer as failed.
+    transfer_timeout: Duration,
 }
 
 /// Generates a beacon packet that contains advertisement information about this dtnd instance.
@@ -148,8 +167,15 @@ pub fn handle_packet(connector_name: String, addr: String, packet: Packet) {
                 } else if !cla_names().contains(&ident.name) {
                     me.name = ident.name;
                     me.state = ModuleState::Active;
+                    me.transfer_results = ident.transfer_results;
+                    me.transfer_timeout = Duration::from_secs(
+                        ident.transfer_timeout.unwrap_or(DEFAULT_TRANSFER_TIMEOUT_S),
+                    );
 
-                    info!("Adding CLA '{}'", me.name);
+                    info!(
+                        "Adding CLA '{}' (transfer results: {})",
+                        me.name, me.transfer_results
+                    );
 
                     let mut settings: HashMap<String, String> = HashMap::new();
                     settings.insert("name".to_string(), me.name.clone());
@@ -226,6 +252,29 @@ pub fn handle_packet(connector_name: String, addr: String, packet: Packet) {
                     error!("Failed to send encountered peer notification: {}", err);
                 }
             }
+            // The module reports the outcome of a transfer dtnd handed to it.
+            Packet::TransferResult(res) => {
+                let key = (addr.clone(), res.bundle_id.clone(), res.dst.clone());
+                if let Some((_, reply)) = PENDING.lock().unwrap().remove(&key) {
+                    info!(
+                        "ECLA transfer result for {} to {} via {}: {}",
+                        res.bundle_id,
+                        res.dst,
+                        me.name,
+                        if res.success { "success" } else { "failure" }
+                    );
+                    let _ = reply.send(if res.success {
+                        TransferResult::Successful
+                    } else {
+                        TransferResult::Failure
+                    });
+                } else {
+                    warn!(
+                        "ECLA transfer result for unknown or expired transfer {} to {} via {}",
+                        res.bundle_id, res.dst, me.name
+                    );
+                }
+            }
             _ => {}
         },
     }
@@ -241,6 +290,8 @@ pub fn handle_connect(connector_name: String, from: String) {
             name: "".to_string(),
             connector: connector_name,
             enable_beacon: true,
+            transfer_results: false,
+            transfer_timeout: Duration::from_secs(DEFAULT_TRANSFER_TIMEOUT_S),
         },
     );
 }
@@ -257,37 +308,111 @@ pub fn handle_disconnect(addr: String) {
     }
 
     MODULE_MAP.lock().unwrap().remove(&addr);
+
+    // Transfers still waiting for a result from this module have failed.
+    let mut pending = PENDING.lock().unwrap();
+    let keys: Vec<PendingKey> = pending.keys().filter(|k| k.0 == addr).cloned().collect();
+    if !keys.is_empty() {
+        info!(
+            "ECLA {} disconnected with {} transfer(s) pending: reporting failure",
+            addr,
+            keys.len()
+        );
+    }
+    for key in keys {
+        if let Some((_, reply)) = pending.remove(&key) {
+            let _ = reply.send(TransferResult::Failure);
+        }
+    }
 }
 
-/// Will schedule a submission to a module by name
-pub fn scheduled_submission(name: String, dest: String, ready: &ByteBuffer) -> TransferResult {
+/// Will schedule a submission to a module by name and answer `reply` with the outcome.
+///
+/// For a module that registered with `transfer_results`, the answer is deferred until the
+/// module sends a TransferResult, the module disconnects, or the transfer times out.
+/// Otherwise the transfer counts as successful once it is handed to the module.
+pub fn scheduled_submission(
+    name: String,
+    dest: String,
+    ready: &ByteBuffer,
+    reply: oneshot::Sender<TransferResult>,
+) {
     debug!(
             "Scheduled submission External Convergence Layer for Destination with Module '{}' and Target '{}'",
             name, dest
         );
 
-    let mut was_sent = TransferResult::Failure;
     let mut connectors_map = CONNECTORS_MAP.lock().unwrap();
     let module_map = MODULE_MAP.lock().unwrap();
-    module_map.iter().for_each(|(addr, value)| {
-        if value.name == name {
-            if let Ok(bndl) = Bundle::try_from(ready.as_slice()) {
-                let packet: Packet = Packet::ForwardData(ForwardData {
-                    dst: dest.to_string(),
-                    src: "".to_string(), // Leave blank for now and let the Module set it to a protocol-specific address on its side
-                    bundle_id: bndl.id(),
-                    data: ready.to_vec(),
-                });
+    for (addr, value) in module_map.iter() {
+        if value.name != name {
+            continue;
+        }
+        let Ok(bndl) = Bundle::try_from(ready.as_slice()) else {
+            continue;
+        };
+        let Some(connector) = connectors_map.get_mut(value.connector.as_str()) else {
+            continue;
+        };
+        let bundle_id = bndl.id();
+        let packet: Packet = Packet::ForwardData(ForwardData {
+            dst: dest.to_string(),
+            src: "".to_string(), // Leave blank for now and let the Module set it to a protocol-specific address on its side
+            bundle_id: bundle_id.clone(),
+            data: ready.to_vec(),
+        });
 
-                if let Some(connector) = connectors_map.get_mut(value.connector.as_str()) {
-                    connector.send_packet(addr, &packet);
-                    was_sent = TransferResult::Successful;
+        if !value.transfer_results {
+            let result = if connector.send_packet(addr, &packet) {
+                TransferResult::Successful
+            } else {
+                TransferResult::Failure
+            };
+            let _ = reply.send(result);
+            return;
+        }
+
+        // Register the pending transfer before sending, so a fast result cannot be missed.
+        let seq = NEXT_PENDING.fetch_add(1, Ordering::Relaxed);
+        let key: PendingKey = (addr.clone(), bundle_id.clone(), dest.clone());
+        if let Some((_, older)) = PENDING
+            .lock()
+            .unwrap()
+            .insert(key.clone(), (seq, reply))
+        {
+            // Same bundle to the same destination still pending: the older attempt is superseded.
+            let _ = older.send(TransferResult::Failure);
+        }
+        if !connector.send_packet(addr, &packet) {
+            if let Some((_, reply)) = PENDING.lock().unwrap().remove(&key) {
+                let _ = reply.send(TransferResult::Failure);
+            }
+            return;
+        }
+        info!(
+            "ECLA transfer of {} to {} via {}: awaiting result (timeout {:?})",
+            bundle_id, dest, name, value.transfer_timeout
+        );
+
+        let timeout = value.transfer_timeout;
+        tokio::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            let mut pending = PENDING.lock().unwrap();
+            if pending.get(&key).map(|(s, _)| *s) == Some(seq) {
+                if let Some((_, reply)) = pending.remove(&key) {
+                    info!(
+                        "ECLA transfer of {} to {} timed out after {:?}: reporting failure",
+                        key.1, key.2, timeout
+                    );
+                    let _ = reply.send(TransferResult::Failure);
                 }
             }
-        }
-    });
+        });
+        return;
+    }
 
-    was_sent
+    // No registered module with this name could take the transfer.
+    let _ = reply.send(TransferResult::Failure);
 }
 
 /// Adds a connector to the registered connectors.

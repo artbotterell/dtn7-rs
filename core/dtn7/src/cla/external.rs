@@ -42,9 +42,7 @@ impl ExternalConvergenceLayer {
                             let name = task_name.clone();
                             tokio::spawn(async move {
                                 debug!("ExternalConvergenceLayer will schedule submission");
-                                reply
-                                    .send(scheduled_submission(name, dest, &ready))
-                                    .unwrap();
+                                scheduled_submission(name, dest, &ready, reply);
                             });
                         } else {
                             reply.send(super::TransferResult::Failure).unwrap();

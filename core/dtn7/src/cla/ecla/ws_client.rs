@@ -96,6 +96,8 @@ impl Client {
                 name: self.module_name.to_string(),
                 enable_beacon: self.enable_beacon,
                 port: self.ecla_port,
+                transfer_results: false,
+                transfer_timeout: None,
             })))
             .await
         {
