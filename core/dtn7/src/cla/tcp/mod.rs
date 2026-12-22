@@ -259,21 +259,70 @@ impl TcpSession {
         }
         (ReceiveState::Terminated, SendState::Terminated)
     }
+    /// Refresh the sending peer's last-contact on inbound traffic. A dynamic
+    /// peer's last_contact is otherwise only updated by IPND beacons (see
+    /// peers_touch / Peer::still_valid), so a peer that exchanges bundles but
+    /// doesn't beacon — e.g. a TCPCL-only dialer — gets reaped at peer_timeout
+    /// mid-session, severing the return path. Treating received traffic as
+    /// contact keeps an active peer alive.
+    fn touch_peer(&self) {
+        if let Some(node) = EndpointID::try_from(self.remote_session_data.node_id.as_ref())
+            .ok()
+            .and_then(|eid| eid.node())
+        {
+            let _ = peers_touch(&node);
+        }
+    }
+    /// The last segment is only acknowledged after the check if received bundles are checked.
+    /// The sender deletes its copy once the whole transfer is acknowledged.
+    fn ack_after_check(flags: XferSegmentFlags) -> bool {
+        flags.contains(XferSegmentFlags::END) && CONFIG.lock().check_received_bundles
+    }
+    /// Stores the bundle of a complete transfer, then sends `ack`, or refuses the transfer
+    /// if the bundle was not accepted.
+    async fn check_and_ack_bundle(
+        &mut self,
+        vec: Vec<u8>,
+        ack: XferAckData,
+    ) -> anyhow::Result<ReceiveState> {
+        let stored = match Bundle::try_from(vec) {
+            Ok(bundle) => {
+                self.touch_peer();
+                crate::core::processing::receive_store(bundle).await
+            }
+            Err(err) => {
+                crate::STATS.lock().broken += 1;
+                Err(err.into())
+            }
+        };
+        match stored {
+            Ok(bp) => {
+                if let Some(bp) = bp {
+                    tokio::spawn(async move {
+                        if let Err(err) = crate::core::processing::dispatch(bp).await {
+                            warn!("Dispatching failed: {}", err);
+                        }
+                    });
+                }
+                trace!("Sending XferAck: TID={}", ack.tid);
+                TcpClPacket::XferAck(ack).write(&mut self.writer).await?;
+            }
+            Err(err) => {
+                error!("Refusing transfer {}: {}", ack.tid, err);
+                TcpClPacket::XferRefuse(XferRefuseData {
+                    reason: XferRefuseReasonCode::NotAcceptable,
+                    tid: ack.tid,
+                })
+                .write(&mut self.writer)
+                .await?;
+            }
+        }
+        Ok(ReceiveState::Idle)
+    }
     async fn process_bundle(&mut self, vec: Vec<u8>, tid: u64) -> anyhow::Result<ReceiveState> {
         match Bundle::try_from(vec) {
             Ok(bundle) => {
-                // Refresh the sending peer's last-contact on inbound traffic. A dynamic
-                // peer's last_contact is otherwise only updated by IPND beacons (see
-                // peers_touch / Peer::still_valid), so a peer that exchanges bundles but
-                // doesn't beacon — e.g. a TCPCL-only dialer — gets reaped at peer_timeout
-                // mid-session, severing the return path. Treating received traffic as
-                // contact keeps an active peer alive.
-                if let Some(node) = EndpointID::try_from(self.remote_session_data.node_id.as_ref())
-                    .ok()
-                    .and_then(|eid| eid.node())
-                {
-                    let _ = peers_touch(&node);
-                }
+                self.touch_peer();
                 tokio::spawn(async move {
                     if let Err(err) = crate::core::processing::receive(bundle).await {
                         error!("Failed to process bundle: {}", err);
@@ -369,14 +418,17 @@ impl TcpSession {
                         }
 
                         buffer.extend_from_slice(&data.buf);
-                        trace!("Sending XferAck: TID={}", data.tid);
-                        TcpClPacket::XferAck(XferAckData {
+                        let ack = XferAckData {
                             tid: data.tid,
                             len: buffer.len() as u64,
                             flags: XferSegmentFlags::empty(),
-                        })
-                        .write(&mut self.writer)
-                        .await?;
+                        };
+                        if Self::ack_after_check(data.flags) {
+                            let state = self.check_and_ack_bundle(buffer, ack).await?;
+                            return Ok((state, send_state));
+                        }
+                        trace!("Sending XferAck: TID={}", data.tid);
+                        TcpClPacket::XferAck(ack).write(&mut self.writer).await?;
 
                         if data.flags.contains(XferSegmentFlags::END) {
                             Ok((self.process_bundle(buffer, data.tid).await?, send_state))
@@ -422,14 +474,17 @@ impl TcpSession {
                             return Ok((state, send_state));
                         }
                         let vec = data.buf.to_vec();
-                        trace!("Sending XferAck: TID={}", data.tid);
-                        TcpClPacket::XferAck(XferAckData {
+                        let ack = XferAckData {
                             tid: data.tid,
                             len: data.len,
                             flags: data.flags,
-                        })
-                        .write(&mut self.writer)
-                        .await?;
+                        };
+                        if Self::ack_after_check(data.flags) {
+                            let state = self.check_and_ack_bundle(vec, ack).await?;
+                            return Ok((state, send_state));
+                        }
+                        trace!("Sending XferAck: TID={}", data.tid);
+                        TcpClPacket::XferAck(ack).write(&mut self.writer).await?;
                         if data.flags.contains(XferSegmentFlags::END) {
                             Ok((self.process_bundle(vec, data.tid).await?, send_state))
                         } else {

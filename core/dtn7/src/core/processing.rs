@@ -1,6 +1,7 @@
 use crate::core::bpsec::{self, ProcessingStep, Verdict};
 use crate::core::bundlepack::*;
 use crate::core::*;
+use crate::routing::erouting::processing::accept_bundle;
 use crate::routing::erouting::BlockUpdate;
 use crate::routing::RoutingNotifcation;
 use crate::store_push_bundle;
@@ -203,6 +204,14 @@ pub async fn receive_store(mut bndl: Bundle) -> Result<Option<BundlePack>> {
     if let Err(err) = validate_bundle(&bndl) {
         STATS.lock().broken += 1;
         return Err(err);
+    }
+    // before the duplicate check, so a refused bundle leaves no trace in the store
+    let check = CONFIG.lock().check_received_bundles;
+    if check && !accept_bundle(bndl.to_cbor()).await {
+        bail!(
+            "bundle {} was not accepted by the external router",
+            bndl.id()
+        );
     }
     if store_add_bundle_if_unknown(&bndl)? {
         info!("Received new bundle: {}", bndl.id());

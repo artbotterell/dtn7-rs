@@ -49,6 +49,10 @@ pub enum Packet {
     ServiceState(ServiceState),
     /// Packet that contains the full initial service state of dtnd at the point of connection.
     ServiceAdd(AddService),
+    /// Packet that asks whether a received bundle may be accepted.
+    RequestBundleCheck(RequestBundleCheck),
+    /// Packet response to a RequestBundleCheck packet.
+    ResponseBundleCheck(ResponseBundleCheck),
 }
 
 impl TryFrom<RoutingNotifcation> for Packet {
@@ -114,6 +118,23 @@ pub struct BlockUpdate {
 pub struct RequestSenderForBundle {
     pub clas: Vec<String>,
     pub bp: BundlePack,
+}
+
+/// Asks whether a received bundle may be accepted, before it is stored.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct RequestBundleCheck {
+    /// Identifies the request. The bundle ID does not, as copies of a bundle can arrive
+    /// at the same time.
+    pub id: u64,
+    /// The CBOR encoded bundle
+    #[serde(with = "crate::cla::ecla::base64")]
+    pub data: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct ResponseBundleCheck {
+    pub id: u64,
+    pub accept: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

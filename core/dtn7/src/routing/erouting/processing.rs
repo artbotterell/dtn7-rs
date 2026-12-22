@@ -1,4 +1,7 @@
-use super::{Packet, PeerState, RequestSenderForBundle, ResponseSenderForBundle, ServiceState};
+use super::{
+    Packet, PeerState, RequestBundleCheck, RequestSenderForBundle, ResponseSenderForBundle,
+    ServiceState,
+};
 use crate::cla::ConvergenceLayerAgent;
 use crate::routing::erouting::Error;
 use crate::{
@@ -9,6 +12,7 @@ use axum::extract::ws::{Message, WebSocket};
 use futures_util::{future, SinkExt, StreamExt, TryStreamExt};
 use log::{debug, error, info, trace};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time;
 use tokio::sync::mpsc;
@@ -18,6 +22,9 @@ use tokio::time::timeout;
 
 /// Maximum timeout for a sender_for_bundle response packet.
 const EROUTING_RESPONSE_TIMEOUT_MS: u64 = 250;
+
+/// Maximum time to wait for a ResponseBundleCheck packet.
+const BUNDLE_CHECK_TIMEOUT: time::Duration = time::Duration::from_secs(2);
 
 /// Holds the channel to send messages to the connected router.
 struct Connection {
@@ -31,6 +38,8 @@ lazy_static! {
     static ref CONNECTION: Arc<Mutex<Option<Connection>>> = Arc::new(Mutex::new(None));
     /// Tracks the response channels for SenderForBundle requests.
     static ref RESPONSES: ResponseMap = ResponseMap::new(Mutex::new(HashMap::new()));
+    /// Tracks the response channels for bundle checks by request id.
+    static ref BUNDLE_CHECKS: Mutex<HashMap<u64, oneshot::Sender<bool>>> = Mutex::default();
 }
 
 fn send_peer_state() {
@@ -102,6 +111,13 @@ pub async fn handle_connection(ws: WebSocket) {
                         }
                     } else {
                         info!("sender_for_bundle no response channel available")
+                    }
+                }
+                Packet::ResponseBundleCheck(packet) => {
+                    let tx = BUNDLE_CHECKS.lock().unwrap().remove(&packet.id);
+                    // the requester may already have timed out
+                    if !tx.is_some_and(|tx| tx.send(packet.accept).is_ok()) {
+                        info!("nothing waits for the bundle check response {}", packet.id);
                     }
                 }
                 // Add a service on packet
@@ -199,6 +215,24 @@ fn unpack_sender_for_bundle(packet: ResponseSenderForBundle) -> (Vec<ClaSenderTa
             .collect(),
         packet.delete_afterwards,
     )
+}
+
+/// Asks the external router whether a received bundle may be accepted. Without an answer,
+/// e.g., because no router is connected, it may not.
+pub async fn accept_bundle(data: Vec<u8>) -> bool {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    if CONNECTION.lock().unwrap().is_none() {
+        return false;
+    }
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = oneshot::channel();
+    BUNDLE_CHECKS.lock().unwrap().insert(id, tx);
+    send_packet(&Packet::RequestBundleCheck(RequestBundleCheck { id, data }));
+
+    let accepted = matches!(timeout(BUNDLE_CHECK_TIMEOUT, rx).await, Ok(Ok(true)));
+    BUNDLE_CHECKS.lock().unwrap().remove(&id);
+    accepted
 }
 
 /// Tries to send a routing requests to the external router and waits for the response.

@@ -24,7 +24,7 @@ pub mod ws_client;
 
 */
 
-mod base64 {
+pub(crate) mod base64 {
     use base64::prelude::*;
 
     use serde::{Deserialize, Serialize};

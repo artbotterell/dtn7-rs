@@ -26,6 +26,10 @@ parallel-bundle-processing = false
 # older dtn7 versions create such bundles, so they are accepted by default
 strict-validation = false
 
+# accept received bundles only with the consent of the connected external router, see
+# doc/erouting.md. Without a connected router all received bundles are refused.
+check-received-bundles = false
+
 # the port on which the web interface listens
 # this provides:
 # - a simple web interface with status information

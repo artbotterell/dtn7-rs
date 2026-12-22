@@ -1,0 +1,216 @@
+//! Runs two dtnd processes, the receiving one with `--check-received-bundles`, and this test
+//! as its external router.
+
+use base64::prelude::*;
+use bp7::{Bundle, EndpointID};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::net::TcpListener;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+
+struct Node {
+    child: Child,
+    web: u16,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Node {
+    fn start(name: &str, args: &[&str]) -> Node {
+        let web = free_port();
+        let dir = tempfile::tempdir().unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_dtnd"))
+            .args(["-n", name, "-w", &web.to_string(), "--disable_nd"])
+            .args(["-j", "1s", "-W", dir.path().to_str().unwrap()])
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let node = Node {
+            child,
+            web,
+            _dir: dir,
+        };
+        wait_until("dtnd answers", || {
+            attohttpc::get(node.url("/status/nodeid")).send().is_ok()
+        });
+        node
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{}", self.web, path)
+    }
+
+    fn post(&self, path: &str, body: &[u8]) {
+        let res = attohttpc::post(self.url(path)).bytes(body).send().unwrap();
+        assert!(res.is_success(), "{path}: {}", res.status());
+    }
+
+    fn bundles(&self) -> Vec<String> {
+        let res = attohttpc::get(self.url("/status/bundles")).send().unwrap();
+        serde_json::from_str(&res.text().unwrap()).unwrap()
+    }
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn wait_until(what: &str, cond: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !cond() {
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "not seen: {what}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn bundle(src: &str, dst: &str) -> Bundle {
+    let mut bundle = bp7::bundle::new_std_payload_bundle(
+        EndpointID::try_from(src).unwrap(),
+        EndpointID::try_from(dst).unwrap(),
+        b"check".to_vec(),
+    );
+    bundle.set_crc(bp7::crc::CRC_32);
+    bundle.calculate_crc();
+    bundle
+}
+
+/// Hands a bundle to dtnd as an ECLA module and returns whether dtnd accepted it.
+async fn forward_from_module(node: &Node, bundle: &mut Bundle) -> bool {
+    let url = format!("ws://127.0.0.1:{}/ws/ecla", node.web);
+    let (mut ws, _) = connect_async(url).await.unwrap();
+    let register = json!({
+        "type": "Register", "name": "test", "enable_beacon": false, "forward_acks": true,
+    });
+    ws.send(Message::Text(register.to_string())).await.unwrap();
+    let mut sent = false;
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("no answer from dtnd")
+            .unwrap()
+            .unwrap();
+        let Ok(packet) = serde_json::from_str::<Value>(msg.to_text().unwrap()) else {
+            continue;
+        };
+        if packet["type"] == "Registered" && !sent {
+            sent = true;
+            let forward = json!({
+                "type": "ForwardData", "src": "peer", "dst": "", "bundle_id": "token",
+                "data": BASE64_STANDARD.encode(bundle.to_cbor()),
+            });
+            ws.send(Message::Text(forward.to_string())).await.unwrap();
+        } else if packet["type"] == "ForwardDataResult" {
+            assert_eq!(packet["bundle_id"], "token");
+            return packet["accepted"].as_bool().unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn received_bundles_need_the_routers_consent() {
+    let tcp = free_port();
+    let receiver = Node::start(
+        "receiver",
+        &[
+            "--check-received-bundles",
+            "--ecla",
+            "-r",
+            "external",
+            "-C",
+            &format!("tcp:port={tcp}"),
+        ],
+    );
+    let sender = Node::start(
+        "sender",
+        &[
+            "-r",
+            "epidemic",
+            "-C",
+            &format!("tcp:port={}", free_port()),
+            "-s",
+            &format!("tcp://127.0.0.1:{tcp}/receiver"),
+        ],
+    );
+
+    // no router connected: refused on every way in
+    let mut forged = bundle("dtn://receiver/app", "dtn://receiver/inbox");
+    receiver.post("/push", &forged.to_cbor());
+    assert!(!forward_from_module(&receiver, &mut forged).await);
+    assert!(receiver.bundles().is_empty());
+
+    let url = format!("ws://127.0.0.1:{}/ws/erouting", receiver.web);
+    let (mut router, _) = connect_async(url).await.unwrap();
+    let accept = Arc::new(AtomicBool::new(false));
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (router_accept, router_asked) = (accept.clone(), asked.clone());
+    tokio::spawn(async move {
+        while let Some(Ok(msg)) = router.next().await {
+            let Ok(packet) = serde_json::from_str::<Value>(msg.to_text().unwrap()) else {
+                continue;
+            };
+            if packet["type"] != "RequestBundleCheck" {
+                continue;
+            }
+            let data = BASE64_STANDARD
+                .decode(packet["data"].as_str().unwrap())
+                .unwrap();
+            let id = Bundle::try_from(data).unwrap().id();
+            router_asked.lock().unwrap().push(id);
+            let answer = json!({
+                "type": "ResponseBundleCheck", "id": packet["id"],
+                "accept": router_accept.load(Ordering::SeqCst),
+            });
+            router
+                .send(Message::Text(answer.to_string()))
+                .await
+                .unwrap();
+        }
+    });
+    let times_asked = |id: &String| asked.lock().unwrap().iter().filter(|i| *i == id).count();
+
+    // a single segment and several segments over TCPCL
+    sender.post("/send?dst=dtn://receiver/inbox", b"small");
+    sender.post("/send?dst=dtn://receiver/inbox", &vec![7; 200_000]);
+    wait_until("both bundles created", || sender.bundles().len() == 2);
+    let sent = sender.bundles();
+
+    // The sender only offers a bundle again if it was told that the transfer failed.
+    wait_until("refused bundles are offered again", || {
+        sent.iter().all(|id| times_asked(id) >= 2)
+    });
+    receiver.post("/push", &forged.to_cbor());
+    assert!(!forward_from_module(&receiver, &mut forged).await);
+    assert_eq!(times_asked(&forged.id()), 2);
+    assert!(receiver.bundles().is_empty());
+    assert_eq!(sender.bundles().len(), 2);
+
+    // earlier refusals do not keep a bundle from being accepted
+    accept.store(true, Ordering::SeqCst);
+    assert!(forward_from_module(&receiver, &mut forged).await);
+    wait_until("accepted bundles arrive", || {
+        sent.iter().all(|id| receiver.bundles().contains(id))
+    });
+    assert!(receiver.bundles().contains(&forged.id()));
+
+    // accepted transfers were acknowledged, so they are not repeated
+    let count: Vec<usize> = sent.iter().map(times_asked).collect();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(count, sent.iter().map(times_asked).collect::<Vec<_>>());
+}

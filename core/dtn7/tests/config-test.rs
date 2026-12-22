@@ -61,10 +61,11 @@ fn load_config(name: &str, content: &str) -> dtn7::DtnConfig {
 fn config_keys_from_example_are_used() {
     let config = load_config(
         "documented-keys",
-        "generate-status-reports = true\nstrict-validation = true\n",
+        "generate-status-reports = true\nstrict-validation = true\ncheck-received-bundles = true\n",
     );
     assert!(config.generate_status_reports);
     assert!(config.strict_validation);
+    assert!(config.check_received_bundles);
 
     // still supported for configurations of older versions
     let config = load_config("legacy-keys", "generate_status_reports = true\n");
@@ -73,6 +74,7 @@ fn config_keys_from_example_are_used() {
     let config = load_config("defaults", "");
     assert!(!config.generate_status_reports);
     assert!(!config.strict_validation);
+    assert!(!config.check_received_bundles);
 }
 
 #[test]
