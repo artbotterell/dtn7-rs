@@ -3,7 +3,7 @@ use std::convert::TryFrom;
 use super::{httpd, janitor};
 use crate::cla::ecla::processing::start_ecla;
 use crate::cla::ConvergenceLayerAgent;
-use crate::core::application_agent::SimpleApplicationAgent;
+use crate::core::processing::register_endpoint;
 use crate::dtnconfig::DtnConfig;
 use crate::ipnd::neighbour_discovery;
 use crate::{cla_add, peers_add, STATS};
@@ -142,9 +142,9 @@ pub async fn start_dtnd(cfg: DtnConfig) -> anyhow::Result<()> {
     }
 
     let local_host_id = CONFIG.lock().host_eid.clone();
-    (*DTNCORE.lock())
-        .register_application_agent(SimpleApplicationAgent::with(local_host_id.clone()).into());
-    for e in &CONFIG.lock().endpoints {
+    register_endpoint(local_host_id.clone()).await;
+    let endpoints = CONFIG.lock().endpoints.clone();
+    for e in &endpoints {
         let eid = if let Ok(eid) = EndpointID::try_from(e.clone()) {
             // TODO: add check if non-local ID that service name is non-singleton ('~') for naming scheme dtn
             eid
@@ -154,7 +154,7 @@ pub async fn start_dtnd(cfg: DtnConfig) -> anyhow::Result<()> {
                 .expect("Error constructing new endpoint")
         };
 
-        (*DTNCORE.lock()).register_application_agent(SimpleApplicationAgent::with(eid).into());
+        register_endpoint(eid).await;
     }
     start_convergencylayers().await;
     if CONFIG.lock().janitor_interval.as_micros() != 0 {

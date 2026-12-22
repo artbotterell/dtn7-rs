@@ -6,6 +6,7 @@ use crate::core::helpers::get_digest_of_bids;
 use crate::core::helpers::is_valid_service_name;
 use crate::core::helpers::rnd_peer;
 use crate::core::peer::PeerType;
+use crate::core::processing::register_endpoint;
 use crate::core::store::BundleStore;
 use crate::peers_add;
 use crate::peers_remove;
@@ -619,13 +620,11 @@ async fn register(
         let eid = host_eid
             .new_endpoint(&path)
             .expect("Error constructing new endpoint");
-        (*DTNCORE.lock())
-            .register_application_agent(SimpleApplicationAgent::with(eid.clone()).into());
+        register_endpoint(eid.clone()).await;
         Ok(format!("Registered {}", eid))
     } else if let Ok(eid) = EndpointID::try_from(path) {
         // fully qualified EID, can be non-singleton endpoint
-        (*DTNCORE.lock())
-            .register_application_agent(SimpleApplicationAgent::with(eid.clone()).into());
+        register_endpoint(eid.clone()).await;
         Ok(format!("Registered URI: {}", eid))
     } else {
         Err((

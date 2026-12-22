@@ -50,7 +50,12 @@ impl ApplicationAgent for SimpleApplicationAgent {
                 store_remove_if_singleton_bundle(bundle);
             }
         } else {
-            // save in temp buffer for delivery
+            // save in temp buffer for delivery, once: a bundle arriving while its endpoint is
+            // registered is found in the store as well
+            let id = |b: &Bundle| (b.primary.source.clone(), b.primary.creation_timestamp.clone());
+            if self.bundles.iter().any(|b| id(b) == id(bundle)) {
+                return;
+            }
             self.bundles.push_back(bundle.clone());
         }
     }

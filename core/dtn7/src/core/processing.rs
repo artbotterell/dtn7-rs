@@ -1,3 +1,4 @@
+use crate::core::application_agent::SimpleApplicationAgent;
 use crate::core::bpsec::{self, ProcessingStep, Verdict};
 use crate::core::bundlepack::*;
 use crate::core::*;
@@ -700,6 +701,50 @@ pub async fn local_delivery(mut bp: BundlePack) -> Result<()> {
     }
     Ok(())
 }
+/// Registers an application agent for an endpoint and gives it the stored bundles still
+/// waiting for it: those not fetched before a restart or an unregistration, and those that
+/// arrived while the endpoint was not registered.
+///
+/// Only for singleton endpoints, as others keep their bundles in the store after delivery.
+pub async fn register_endpoint(eid: EndpointID) {
+    let waiting: Vec<BundlePack> = {
+        // taken under the lock, so that anything delivered later is not in this list
+        let mut core = DTNCORE.lock();
+        let is_new = !core.is_in_endpoints(&eid);
+        core.register_application_agent(SimpleApplicationAgent::with(eid.clone()).into());
+        if !is_new || eid.is_non_singleton() {
+            return;
+        }
+        let mut stored = (*STORE.lock()).bundles();
+        stored.retain(|bp| bp.destination == eid && !bp.has_expired());
+        stored
+    };
+    let (delivered, dispatching): (Vec<_>, Vec<_>) = waiting
+        .into_iter()
+        .filter(|bp| !bp.has_constraint(Constraint::Deleted))
+        .partition(|bp| bp.has_constraint(Constraint::LocalEndpoint));
+    // status report and statistics were done on the first delivery
+    let mut delivered: Vec<_> = delivered
+        .iter()
+        .filter_map(|bp| store_get_bundle(bp.id()))
+        .collect();
+    delivered.sort_by_key(|b| b.primary.creation_timestamp.dtntime());
+    if let Some(aa) = (*DTNCORE.lock()).get_endpoint_mut(&eid) {
+        for bndl in &delivered {
+            info!("Delivering {} again", bndl.id());
+            aa.push(bndl);
+        }
+    }
+    for bp in dispatching {
+        if !bp.has_constraint(Constraint::DispatchPending) {
+            continue;
+        }
+        if let Err(err) = local_delivery(bp).await {
+            warn!("Local delivery failed: {}", err);
+        }
+    }
+}
+
 pub fn contraindicated(mut bp: BundlePack) -> Result<()> {
     info!("Bundle marked for contraindication: {}", bp.id());
     bp.add_constraint(Constraint::Contraindicated);
