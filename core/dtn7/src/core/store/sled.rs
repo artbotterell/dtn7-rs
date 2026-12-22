@@ -140,15 +140,17 @@ impl BundleStore for SledBundleStore {
     fn get_bundle(&self, bpid: &str) -> Option<bp7::Bundle> {
         self.bundles
             .get(bpid)
-            .map(|b| Bundle::try_from(b.unwrap().as_ref().to_vec()).unwrap())
             .ok()
+            .flatten()
+            .map(|b| Bundle::try_from(b.as_ref().to_vec()).unwrap())
     }
 
     fn get_metadata(&self, bpid: &str) -> Option<BundlePack> {
         self.metadata
             .get(bpid)
-            .map(|b| b.unwrap().as_ref().into())
             .ok()
+            .flatten()
+            .map(|b| b.as_ref().into())
     }
 }
 
@@ -193,7 +195,7 @@ mod tests {
         drop(store);
 
         let mut store = open(dir.path());
-        assert!(!store.is_known(&id));
+        assert!(!store.is_known(&id) && store.get_metadata(&id).is_none());
         store.push(&bndl).unwrap();
         assert!(store.is_known(&id));
         store.update_metadata(&BundlePack::from(&bndl)).unwrap();
@@ -206,5 +208,6 @@ mod tests {
         store.remove(&id).unwrap();
         assert!(store.push(&bndl).is_err());
         assert!(store.is_known(&id) && !store.has_item(&id));
+        assert!(store.get_bundle(&id).is_none());
     }
 }
