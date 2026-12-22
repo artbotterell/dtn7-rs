@@ -16,7 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 struct Node {
     child: Child,
     web: u16,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Drop for Node {
@@ -35,14 +35,10 @@ impl Node {
             .args(["-j", "1s", "-W", dir.path().to_str().unwrap()])
             .args(args)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(dir.path().join("log")).unwrap())
             .spawn()
             .unwrap();
-        let node = Node {
-            child,
-            web,
-            _dir: dir,
-        };
+        let node = Node { child, web, dir };
         wait_until("dtnd answers", || {
             attohttpc::get(node.url("/status/nodeid")).send().is_ok()
         });
@@ -56,6 +52,11 @@ impl Node {
     fn post(&self, path: &str, body: &[u8]) {
         let res = attohttpc::post(self.url(path)).bytes(body).send().unwrap();
         assert!(res.is_success(), "{path}: {}", res.status());
+    }
+
+    fn logged(&self, text: &str) -> bool {
+        let log = std::fs::read(self.dir.path().join("log")).unwrap();
+        String::from_utf8_lossy(&log).contains(text)
     }
 
     fn bundles(&self) -> Vec<String> {
@@ -155,6 +156,11 @@ async fn received_bundles_need_the_routers_consent() {
     assert!(!forward_from_module(&receiver, &mut forged).await);
     assert!(receiver.bundles().is_empty());
 
+    // over TCPCL with a reason that does not advise against a retry
+    sender.post("/send?dst=dtn://receiver/inbox", b"small");
+    wait_until("refusal without a router", || receiver.logged("(Unknown)"));
+    assert!(!receiver.logged("(NotAcceptable)"));
+
     let url = format!("ws://127.0.0.1:{}/ws/erouting", receiver.web);
     let (mut router, _) = connect_async(url).await.unwrap();
     let accept = Arc::new(AtomicBool::new(false));
@@ -185,8 +191,7 @@ async fn received_bundles_need_the_routers_consent() {
     });
     let times_asked = |id: &String| asked.lock().unwrap().iter().filter(|i| *i == id).count();
 
-    // a single segment and several segments over TCPCL
-    sender.post("/send?dst=dtn://receiver/inbox", b"small");
+    // a single segment (sent above) and several segments over TCPCL
     sender.post("/send?dst=dtn://receiver/inbox", &vec![7; 200_000]);
     wait_until("both bundles created", || sender.bundles().len() == 2);
     let sent = sender.bundles();
@@ -195,6 +200,7 @@ async fn received_bundles_need_the_routers_consent() {
     wait_until("refused bundles are offered again", || {
         sent.iter().all(|id| times_asked(id) >= 2)
     });
+    assert!(receiver.logged("(NotAcceptable)"));
     receiver.post("/push", &forged.to_cbor());
     assert!(!forward_from_module(&receiver, &mut forged).await);
     assert_eq!(times_asked(&forged.id()), 2);

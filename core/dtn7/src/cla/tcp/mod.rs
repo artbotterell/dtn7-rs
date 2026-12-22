@@ -22,6 +22,7 @@ use tokio::sync::Mutex;
 use tokio::time::{self};
 //use std::net::TcpStream;
 use super::tcp::proto::*;
+use crate::core::processing::NotAcceptable;
 use crate::core::store::BundleStore;
 use crate::core::PeerType;
 use crate::{peers_add, peers_known, peers_touch, STORE};
@@ -292,7 +293,7 @@ impl TcpSession {
             }
             Err(err) => {
                 crate::STATS.lock().broken += 1;
-                Err(err.into())
+                Err(NotAcceptable(err.to_string()).into())
             }
         };
         match stored {
@@ -308,9 +309,15 @@ impl TcpSession {
                 TcpClPacket::XferAck(ack).write(&mut self.writer).await?;
             }
             Err(err) => {
-                error!("Refusing transfer {}: {}", ack.tid, err);
+                // NotAcceptable tells the sender not to retry (RFC 9174, 5.2.4)
+                let reason = if err.is::<NotAcceptable>() {
+                    XferRefuseReasonCode::NotAcceptable
+                } else {
+                    XferRefuseReasonCode::Unknown
+                };
+                error!("Refusing transfer {} ({:?}): {}", ack.tid, reason, err);
                 TcpClPacket::XferRefuse(XferRefuseData {
-                    reason: XferRefuseReasonCode::NotAcceptable,
+                    reason,
                     tid: ack.tid,
                 })
                 .write(&mut self.writer)

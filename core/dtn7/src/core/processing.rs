@@ -197,21 +197,31 @@ pub async fn receive(bndl: Bundle) -> Result<()> {
     Ok(())
 }
 
+/// A received bundle was rejected for good: offering it again unchanged is pointless.
+/// Other errors of `receive_store` may be temporary.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NotAcceptable(pub String);
+
 /// The part of `receive` up to storing the bundle. Returns the BundlePack to dispatch, or None
 /// if there is nothing to dispatch (already known, or deleted under policy). Once this returns
 /// Ok, dtnd is responsible for the bundle.
 pub async fn receive_store(mut bndl: Bundle) -> Result<Option<BundlePack>> {
     if let Err(err) = validate_bundle(&bndl) {
         STATS.lock().broken += 1;
-        return Err(err);
+        return Err(NotAcceptable(err.to_string()).into());
     }
     // before the duplicate check, so a refused bundle leaves no trace in the store
     let check = CONFIG.lock().check_received_bundles;
-    if check && !accept_bundle(bndl.to_cbor()).await {
-        bail!(
-            "bundle {} was not accepted by the external router",
-            bndl.id()
-        );
+    if check {
+        match accept_bundle(bndl.to_cbor()).await {
+            Some(true) => {}
+            Some(false) => bail!(NotAcceptable(format!(
+                "bundle {} was not accepted by the external router",
+                bndl.id()
+            ))),
+            None => bail!("no external router checked bundle {}", bndl.id()),
+        }
     }
     if store_add_bundle_if_unknown(&bndl)? {
         info!("Received new bundle: {}", bndl.id());

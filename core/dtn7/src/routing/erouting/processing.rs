@@ -217,22 +217,22 @@ fn unpack_sender_for_bundle(packet: ResponseSenderForBundle) -> (Vec<ClaSenderTa
     )
 }
 
-/// Asks the external router whether a received bundle may be accepted. Without an answer,
-/// e.g., because no router is connected, it may not.
-pub async fn accept_bundle(data: Vec<u8>) -> bool {
+/// Asks the external router whether a received bundle may be accepted. None if there is no
+/// answer, e.g., because no router is connected.
+pub async fn accept_bundle(data: Vec<u8>) -> Option<bool> {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
     if CONNECTION.lock().unwrap().is_none() {
-        return false;
+        return None;
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = oneshot::channel();
     BUNDLE_CHECKS.lock().unwrap().insert(id, tx);
     send_packet(&Packet::RequestBundleCheck(RequestBundleCheck { id, data }));
 
-    let accepted = matches!(timeout(BUNDLE_CHECK_TIMEOUT, rx).await, Ok(Ok(true)));
+    let answer = timeout(BUNDLE_CHECK_TIMEOUT, rx).await;
     BUNDLE_CHECKS.lock().unwrap().remove(&id);
-    accepted
+    answer.ok()?.ok()
 }
 
 /// Tries to send a routing requests to the external router and waits for the response.

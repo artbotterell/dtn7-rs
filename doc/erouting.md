@@ -56,7 +56,7 @@ The ``RequestSenderForBundle`` is the most important packet. It specifies that a
 
 dtnd → external
 
-The ``RequestBundleCheck`` is only emitted if dtnd runs with ``--check-received-bundles``. It asks whether a bundle received from another node, through any CLA or ``/push``, may be accepted. The bundle is not stored yet. If no ``ResponseBundleCheck`` is received within 2 s, or no router is connected, dtnd refuses the bundle. The TCP CLA then refuses the transfer instead of acknowledging it, and ECLA modules with acknowledged forwarding get a negative result, so the sender keeps the bundle. Bundles created on this node are not checked.
+The ``RequestBundleCheck`` is only emitted if dtnd runs with ``--check-received-bundles``. It asks whether a bundle received from another node, through any CLA or ``/push``, may be accepted. The bundle is not stored yet. If no ``ResponseBundleCheck`` is received within 2 s, or no router is connected, dtnd refuses the bundle. The TCP CLA then refuses the transfer instead of acknowledging it, with the reason "Not Acceptable" if the router rejected the bundle and "Unknown" if there was no answer, and ECLA modules with acknowledged forwarding get a negative result, so the sender keeps the bundle. Bundles created on this node are not checked.
 
 - ``id``: Number identifying this request
 - ``data``: The CBOR encoded bundle, base64 encoded
