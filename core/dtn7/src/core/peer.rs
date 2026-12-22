@@ -175,6 +175,7 @@ impl DtnPeer {
                         dest,
                         cla_name: cla_instance.name().into(),
                         next_hop: self.eid.clone(),
+                        blocks: vec![],
                     });
                 }
             }

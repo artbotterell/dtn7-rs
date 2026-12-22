@@ -64,6 +64,8 @@ pub struct ClaSenderTask {
     pub dest: String,
     pub cla_name: String,
     pub next_hop: EndpointID,
+    /// Extension blocks to set in the copy sent to this hop, chosen by an external router.
+    pub blocks: Vec<crate::routing::erouting::BlockUpdate>,
 }
 
 impl ClaSenderTask {

@@ -210,6 +210,7 @@ The ``ResponseSenderForBundle`` as the name suggests is the response to a ``Requ
   - ``port``(optional): Port for the CLA
   - ``agent``: Name of the CLA
   - ``next_hop``: EndpointID of the next hop (e.g. the node where the bundle should be sent to)
+  - ``blocks``(optional): Extension blocks to set in the copy sent to this hop, each with a ``block_type`` and its ``data`` as an array of byte values. The data replaces that of the bundle's block of this type, or a new block is added. The stored bundle does not change. Block types dtnd processes itself (payload, previous node, bundle age, hop count, BPSec) are ignored. Replacing a block covered by a BIB from another node makes that BIB invalid.
 
 ```json
 {
@@ -220,7 +221,8 @@ The ``ResponseSenderForBundle`` as the name suggests is the response to a ``Requ
       "remote": { ... },
       "port": 1837,
       "agent": "mtcp",
-      "next_hop": [ 1, "//nodex/..." ]
+      "next_hop": [ 1, "//nodex/..." ],
+      "blocks": [ { "block_type": 192, "data": [ 1, 2, 3 ] } ]
     },
     ...
   ]

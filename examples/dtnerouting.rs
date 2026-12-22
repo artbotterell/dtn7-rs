@@ -94,6 +94,7 @@ impl EpidemicStrategy {
                             port: c.1,
                             agent: c.0.clone(),
                             next_hop: p.eid.clone(),
+                            blocks: vec![],
                         });
                         break;
                     } else {
@@ -108,6 +109,7 @@ impl EpidemicStrategy {
                             port: c.1,
                             agent: c.0.clone(),
                             next_hop: p.eid.clone(),
+                            blocks: vec![],
                         });
                     }
                 }
@@ -129,6 +131,7 @@ fn flooding_strategy(clas: Vec<String>, _: BundlePack) -> (Vec<Sender>, bool) {
                     port: c.1,
                     agent: c.0.clone(),
                     next_hop: p.eid.clone(),
+                    blocks: vec![],
                 });
             }
         }

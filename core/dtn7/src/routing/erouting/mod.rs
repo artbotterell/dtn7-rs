@@ -96,6 +96,18 @@ pub struct Sender {
     pub port: Option<u16>,
     pub agent: String,
     pub next_hop: EndpointID,
+    /// Extension blocks to set in the copy of the bundle sent to this hop.
+    #[serde(default)]
+    pub blocks: Vec<BlockUpdate>,
+}
+
+/// Content for an extension block of a forwarded bundle. It replaces the data of the
+/// bundle's block of this type, or is added as a new block if there is none. The stored
+/// bundle is not changed. Block types dtnd processes itself, e.g., the payload, are refused.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct BlockUpdate {
+    pub block_type: bp7::CanonicalBlockType,
+    pub data: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -177,6 +189,24 @@ pub struct ServiceState {
 mod tests {
     use super::*;
     use std::convert::TryFrom;
+
+    #[test]
+    fn sender_blocks_are_optional() {
+        let json = r#"{"remote":{"Generic":"n2"},"port":0,"agent":"x","next_hop":[1,"//n2/"]"#;
+        let old: Sender = serde_json::from_str(&format!("{json}}}")).unwrap();
+        assert!(old.blocks.is_empty());
+        let new: Sender = serde_json::from_str(&format!(
+            r#"{json},"blocks":[{{"block_type":192,"data":[1,255]}}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            new.blocks,
+            [BlockUpdate {
+                block_type: 192,
+                data: vec![1, 255]
+            }]
+        );
+    }
 
     #[test]
     fn notifications_about_unknown_peers_are_not_converted() {

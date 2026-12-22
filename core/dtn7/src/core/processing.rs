@@ -1,6 +1,7 @@
 use crate::core::bpsec::{self, ProcessingStep, Verdict};
 use crate::core::bundlepack::*;
 use crate::core::*;
+use crate::routing::erouting::BlockUpdate;
 use crate::routing::RoutingNotifcation;
 use crate::store_push_bundle;
 use crate::store_remove;
@@ -11,6 +12,7 @@ use crate::{routing_notify, routing_sender_for_bundle, store_add_bundle_if_unkno
 
 use bp7::administrative_record::*;
 use bp7::bundle::*;
+use bp7::crc::CrcBlock;
 use bp7::flags::*;
 use bp7::CanonicalData;
 use bp7::{
@@ -405,6 +407,28 @@ async fn handle_previous_node_block(mut bundle: Bundle) -> Result<Bundle> {
     }
     Ok(bundle)
 }
+/// Sets the extension blocks an external router chose for a hop in the copy sent to it.
+fn apply_block_updates(bundle: &mut Bundle, updates: &[BlockUpdate]) {
+    for update in updates {
+        if is_known_block_type(update.block_type) {
+            warn!(
+                "Router may not set block type {} of bundle {}, ignoring",
+                update.block_type,
+                bundle.id()
+            );
+            continue;
+        }
+        let data = CanonicalData::Unknown(update.data.clone());
+        if let Some(block) = bundle.extension_block_by_type_mut(update.block_type) {
+            block.set_data(data);
+        } else {
+            let mut block = bp7::canonical::new_canonical_block(update.block_type, 0, 0, data);
+            block.set_crc_type(bundle.primary.crc.to_code());
+            bundle.add_canonical_block(block);
+        }
+    }
+}
+
 // forward a bundle pack's bundle to another node.
 pub async fn forward(mut bp: BundlePack) -> Result<()> {
     let bpid = bp.id().to_string();
@@ -466,16 +490,28 @@ pub async fn forward(mut bp: BundlePack) -> Result<()> {
         // Handle bundle age block
         bndl = handle_bundle_age_block(bndl).await?;
 
-        // only the copy sent is changed, retries start from the stored bundle
-        if let Verdict::Drop(reason) = bpsec::enforce(ProcessingStep::Forward, &mut bndl) {
-            delete(bp, reason).await?;
-            bail!("bundle {} violates the security policy", bpid);
+        // only the copies sent are changed, retries start from the stored bundle
+        let mut copies: Vec<(Vec<BlockUpdate>, bp7::ByteBuffer)> = Vec::new();
+        for n in &nodes {
+            if copies.iter().any(|(blocks, _)| *blocks == n.blocks) {
+                continue;
+            }
+            let mut copy = bndl.clone();
+            apply_block_updates(&mut copy, &n.blocks);
+            if let Verdict::Drop(reason) = bpsec::enforce(ProcessingStep::Forward, &mut copy) {
+                delete(bp, reason).await?;
+                bail!("bundle {} violates the security policy", bpid);
+            }
+            copies.push((n.blocks.clone(), copy.to_cbor()));
         }
 
         let mut wg = Vec::new();
-        let bundle_data = bndl.to_cbor();
         for n in nodes {
-            let bd = bundle_data.clone(); // TODO: optimize cloning away, reference should do
+            let bd = copies
+                .iter()
+                .find(|(blocks, _)| *blocks == n.blocks)
+                .map(|(_, data)| data.clone()) // TODO: optimize cloning away, reference should do
+                .expect("a copy was encoded for every hop");
             let bpid = bpid.clone();
             let bundle_sent = std::sync::Arc::clone(&bundle_sent);
             let n = n.clone();
@@ -841,6 +877,45 @@ mod tests {
     use bp7::primary::PrimaryBlockBuilder;
     use std::convert::TryFrom;
     use std::time::Duration;
+
+    #[test]
+    fn block_updates_replace_add_and_refuse() {
+        let update = |block_type, data: &[u8]| BlockUpdate {
+            block_type,
+            data: data.to_vec(),
+        };
+        let mut bndl = bundle_with_age(0, Duration::from_secs(60));
+        bndl.add_canonical_block(bp7::canonical::new_canonical_block(
+            192,
+            0,
+            0,
+            CanonicalData::Unknown(vec![0x01]),
+        ));
+        bndl.set_crc(bp7::crc::CRC_32);
+        let number = bndl.extension_block_by_type(192).unwrap().block_number;
+
+        let updates = [
+            update(192, &[0x02, 0x03]),
+            update(193, &[0x04]),
+            update(PAYLOAD_BLOCK, b"x"),
+        ];
+        apply_block_updates(&mut bndl, &updates);
+
+        let mut sent = Bundle::try_from(bndl.to_cbor()).unwrap();
+        assert!(sent.crc_valid());
+        assert!(sent.validate().is_ok());
+        assert_eq!(sent.payload().unwrap(), b"age");
+        assert_eq!(sent.canonicals.len(), 4);
+        for (block_type, data) in [(192, vec![0x02, 0x03]), (193, vec![0x04])] {
+            let block = sent.extension_block_by_type(block_type).unwrap();
+            assert_eq!(block.data(), &CanonicalData::Unknown(data));
+            assert_eq!(block.crc.to_code(), bp7::crc::CRC_32);
+        }
+        assert_eq!(
+            sent.extension_block_by_type(192).unwrap().block_number,
+            number
+        );
+    }
 
     fn bundle_with_age(age_ms: u64, lifetime: Duration) -> Bundle {
         let src = EndpointID::try_from("dtn://age-sender/app".to_string()).unwrap();
