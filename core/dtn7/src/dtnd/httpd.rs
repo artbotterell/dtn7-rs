@@ -61,33 +61,75 @@ async fn ws_application_agent(
 }
 */
 
+/// Programs on this computer, but no websites open in a browser on it.
 struct RequireLocalhost;
+/// Also the neighbors that exchange bundles over HTTP, from anywhere.
+struct RequirePeer;
+
+fn is_localhost(addr: &SocketAddr) -> bool {
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_loopback(),
+        // workaround for bug in std when handling IPv4 in IPv6 addresses
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.to_ipv4().map_or(false, |ip| ip.is_loopback())
+        }
+    }
+}
+
+/// Whether a browser sent this request for a website other than this one. That includes websites whose
+/// own name leads to this computer.
+fn from_website(headers: &http::HeaderMap, local: bool) -> bool {
+    // a header that is not text counts as foreign
+    let get = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or("?"));
+    let host = get("host");
+    let name = host.map(|h| match h.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => h,
+    });
+    let local_name = |name: &str| {
+        name.eq_ignore_ascii_case("localhost")
+            || name
+                .trim_matches(|c| c == '[' || c == ']')
+                .parse::<std::net::IpAddr>()
+                .map_or(false, |ip| is_localhost(&SocketAddr::new(ip, 0)))
+    };
+    (local && !name.map_or(true, local_name))
+        || get("sec-fetch-site").map_or(false, |s| s != "same-origin" && s != "none")
+        || get("origin").map_or(false, |o| {
+            o.strip_prefix("http://") != Some(host.unwrap_or("?"))
+        })
+}
+
+fn check_access<B>(conn: &RequestParts<B>, peers: bool) -> Result<(), StatusCode> {
+    if CONFIG.lock().unsafe_httpd {
+        return Ok(());
+    }
+    let local = conn
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map_or(false, |ConnectInfo(addr)| is_localhost(addr));
+    if (local || peers) && !from_website(conn.headers(), local) {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
 
 #[async_trait]
-impl<B> extract::FromRequest<B> for RequireLocalhost
-where
-    B: Send,
-{
+impl<B: Send> extract::FromRequest<B> for RequireLocalhost {
     type Rejection = StatusCode;
 
     async fn from_request(conn: &mut RequestParts<B>) -> Result<Self, Self::Rejection> {
-        if CONFIG.lock().unsafe_httpd {
-            return Ok(Self);
-        }
-        if let Some(ConnectInfo(addr)) = conn.extensions().get::<ConnectInfo<SocketAddr>>() {
-            if addr.ip().is_loopback() {
-                return Ok(Self);
-            } else if let std::net::IpAddr::V6(ipv6) = addr.ip() {
-                // workaround for bug in std when handling IPv4 in IPv6 addresses
-                if let Some(ipv4) = ipv6.to_ipv4() {
-                    if ipv4.is_loopback() {
-                        return Ok(Self);
-                    }
-                }
-            }
-        }
+        check_access(conn, false).map(|_| Self)
+    }
+}
 
-        Err(StatusCode::FORBIDDEN)
+#[async_trait]
+impl<B: Send> extract::FromRequest<B> for RequirePeer {
+    type Rejection = StatusCode;
+
+    async fn from_request(conn: &mut RequestParts<B>) -> Result<Self, Self::Rejection> {
+        check_access(conn, true).map(|_| Self)
     }
 }
 
@@ -793,7 +835,7 @@ async fn download_hex(
 }
 
 /// Routes only reachable from localhost, e.g., to send bundles or control the node.
-fn local_only_routes(cors: CorsLayer) -> Router {
+fn local_only_routes() -> Router {
     let mut routes = Router::new()
         .route("/peers/add", get(http_peers_add))
         .route("/peers/del", get(http_peers_delete))
@@ -841,43 +883,76 @@ fn local_only_routes(cors: CorsLayer) -> Router {
         )
     }
 
-    // layers only apply to the routes added before them
-    routes
-        .layer(from_extractor::<RequireLocalhost>())
-        .layer(cors)
-}
-
-pub async fn spawn_httpd() -> Result<()> {
-    let cors = CorsLayer::new()
-        // allow `GET` and `POST` when accessing the resource
-        .allow_methods([http::Method::GET, http::Method::POST, http::Method::DELETE])
-        // allow requests from any origin
-        .allow_origin(Any);
-
-    let app_local_only = local_only_routes(cors.clone());
-
-    let app = app_local_only
+    routes = routes
         .route("/", get(index))
         .route("/peers", get(web_peers))
         .route("/bundles", get(web_bundles))
         .route("/download.hex", get(download_hex))
-        .route("/download", get(download))
-        .route("/push", post(push_post))
-        .layer(DefaultBodyLimit::disable())
         .route("/status/nodeid", get(status_node_id))
         .route("/status/eids", get(status_eids))
-        .route("/status/bundles", get(status_bundles))
         .route("/status/bundles/filtered", get(status_bundles_filtered))
         .route(
             "/status/bundles/filtered/digest",
             get(status_bundles_filtered_digest),
         )
         .route("/status/bundles/verbose", get(status_bundles_verbose))
-        .route("/status/bundles/digest", get(status_bundles_digest))
         .route("/status/store", get(status_store))
         .route("/status/peers", get(status_peers))
-        .route("/status/info", get(status_info))
-        .layer(cors.clone());
+        .route("/status/info", get(status_info));
+    if !cla_configured("http") {
+        routes = routes.merge(push_routes());
+    }
+    if !cla_configured("httppull") {
+        routes = routes.merge(pull_routes());
+    }
+
+    // layers only apply to the routes added before them
+    routes.layer(from_extractor::<RequireLocalhost>())
+}
+
+fn cla_configured(name: &str) -> bool {
+    let clas = &CONFIG.lock().clas;
+    clas.iter()
+        .any(|(cla, _)| <&'static str>::from(cla.clone()) == name)
+}
+
+/// What neighbors with the `http` CLA use.
+fn push_routes() -> Router {
+    Router::new()
+        .route("/push", post(push_post))
+        .layer(DefaultBodyLimit::disable())
+}
+
+/// What neighbors with the `httppull` CLA use.
+fn pull_routes() -> Router {
+    Router::new()
+        .route("/download", get(download))
+        .route("/status/bundles", get(status_bundles))
+        .route("/status/bundles/digest", get(status_bundles_digest))
+}
+
+fn all_routes() -> Router {
+    let mut peers = Router::new();
+    if cla_configured("http") {
+        peers = peers.merge(push_routes());
+    }
+    if cla_configured("httppull") {
+        peers = peers.merge(pull_routes());
+    }
+    let app = local_only_routes().merge(peers.layer(from_extractor::<RequirePeer>()));
+    if !CONFIG.lock().unsafe_httpd {
+        return app;
+    }
+    let cors = CorsLayer::new()
+        // allow `GET` and `POST` when accessing the resource
+        .allow_methods([http::Method::GET, http::Method::POST, http::Method::DELETE])
+        // allow requests from any origin
+        .allow_origin(Any);
+    app.layer(cors)
+}
+
+pub async fn spawn_httpd() -> Result<()> {
+    let app = all_routes();
 
     let port = CONFIG.lock().webport;
 
@@ -964,14 +1039,21 @@ mod tests {
             config.ecla_enable = true;
             previous
         };
-        let routes = local_only_routes(CorsLayer::new());
+        let routes = all_routes();
         {
             let mut config = CONFIG.lock();
             config.routing = routing;
             config.ecla_enable = ecla_enable;
         }
 
-        for path in ["/ws/erouting", "/ws/ecla", "/status/bpsec"] {
+        for path in [
+            "/ws/erouting",
+            "/ws/ecla",
+            "/status/bpsec",
+            "/",
+            "/status/bundles",
+            "/download?x",
+        ] {
             for (client, forbidden) in [("10.0.0.1", true), ("127.0.0.1", false)] {
                 let mut request = http::Request::get(path)
                     .body(axum::body::Body::empty())
@@ -988,6 +1070,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn websites_are_told_from_programs() {
+        let foreign = |local: bool, headers: &[(&'static str, &'static str)]| {
+            let mut map = http::HeaderMap::new();
+            for (k, v) in headers {
+                map.insert(*k, v.parse().unwrap());
+            }
+            from_website(&map, local)
+        };
+        let host = ("host", "127.0.0.1:3000");
+        assert!(!foreign(true, &[]));
+        assert!(!foreign(true, &[host]));
+        assert!(!foreign(true, &[("host", "[::1]:3000")]));
+        assert!(!foreign(true, &[("host", "[::1]")]));
+        assert!(!foreign(
+            true,
+            &[("host", "LocalHost:3000"), ("sec-fetch-site", "none")]
+        ));
+        assert!(!foreign(
+            true,
+            &[
+                host,
+                ("origin", "http://127.0.0.1:3000"),
+                ("sec-fetch-site", "same-origin")
+            ]
+        ));
+        assert!(foreign(true, &[host, ("origin", "http://evil.example")]));
+        assert!(foreign(true, &[host, ("origin", "http://127.0.0.1:8000")]));
+        assert!(foreign(true, &[host, ("origin", "null")]));
+        assert!(foreign(true, &[host, ("sec-fetch-site", "cross-site")]));
+        assert!(foreign(true, &[host, ("sec-fetch-site", "same-site")]));
+        assert!(foreign(true, &[("host", "evil.example:3000")]));
+        assert!(foreign(true, &[("host", "localhost.evil.example")]));
+        // neighbors name this node as they like
+        assert!(!foreign(false, &[("host", "node1:3000")]));
+        assert!(foreign(
+            false,
+            &[("host", "node1:3000"), ("origin", "http://evil.example")]
+        ));
     }
 
     #[tokio::test]
