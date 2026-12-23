@@ -62,8 +62,12 @@ impl TryFrom<RoutingNotifcation> for Packet {
     /// longer known, e.g., because they were removed in the meantime.
     fn try_from(notification: RoutingNotifcation) -> anyhow::Result<Self> {
         let packet = match notification {
-            RoutingNotifcation::SendingFailed(bid, cla_sender) => {
-                Packet::SendingFailed(SendingFailed { bid, cla_sender })
+            RoutingNotifcation::SendingFailed(bid, cla_sender, refused) => {
+                Packet::SendingFailed(SendingFailed {
+                    bid,
+                    cla_sender,
+                    refused,
+                })
             }
             RoutingNotifcation::SendingSucceeded(bid, cla_sender) => {
                 Packet::SendingSucceeded(SendingSucceeded { bid, cla_sender })
@@ -135,6 +139,9 @@ pub struct RequestBundleCheck {
 pub struct ResponseBundleCheck {
     pub id: u64,
     pub accept: bool,
+    /// If not accepted: the same bundle may be accepted later.
+    #[serde(default)]
+    pub retry: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -158,6 +165,9 @@ pub struct Timeout {
 pub struct SendingFailed {
     pub bid: BundleID,
     pub cla_sender: String,
+    /// The TCPCLv4 reason code (RFC 9174, 5.2.4) if the next hop refused the bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<u8>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

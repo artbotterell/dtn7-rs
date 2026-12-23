@@ -139,7 +139,7 @@ async fn handle_routing_cmd(mut rx: mpsc::Receiver<RoutingCmd>) {
                 let _ = tx.send(format!("{:?}", core.history));
             }
             super::RoutingCmd::Notify(notification) => match notification {
-                RoutingNotifcation::SendingFailed(bid, cla_sender) => {
+                RoutingNotifcation::SendingFailed(bid, cla_sender, _) => {
                     core.sending_failed(bid.as_str(), cla_sender.as_str());
                 }
                 RoutingNotifcation::IncomingBundle(bndl) => {

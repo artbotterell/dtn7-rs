@@ -1,6 +1,6 @@
 use super::{
-    Packet, PeerState, RequestBundleCheck, RequestSenderForBundle, ResponseSenderForBundle,
-    ServiceState,
+    Packet, PeerState, RequestBundleCheck, RequestSenderForBundle, ResponseBundleCheck,
+    ResponseSenderForBundle, ServiceState,
 };
 use crate::cla::ConvergenceLayerAgent;
 use crate::routing::erouting::Error;
@@ -39,7 +39,7 @@ lazy_static! {
     /// Tracks the response channels for SenderForBundle requests.
     static ref RESPONSES: ResponseMap = ResponseMap::new(Mutex::new(HashMap::new()));
     /// Tracks the response channels for bundle checks by request id.
-    static ref BUNDLE_CHECKS: Mutex<HashMap<u64, oneshot::Sender<bool>>> = Mutex::default();
+    static ref BUNDLE_CHECKS: Mutex<HashMap<u64, oneshot::Sender<ResponseBundleCheck>>> = Mutex::default();
 }
 
 fn send_peer_state() {
@@ -114,10 +114,11 @@ pub async fn handle_connection(ws: WebSocket) {
                     }
                 }
                 Packet::ResponseBundleCheck(packet) => {
-                    let tx = BUNDLE_CHECKS.lock().unwrap().remove(&packet.id);
+                    let id = packet.id;
+                    let tx = BUNDLE_CHECKS.lock().unwrap().remove(&id);
                     // the requester may already have timed out
-                    if !tx.is_some_and(|tx| tx.send(packet.accept).is_ok()) {
-                        info!("nothing waits for the bundle check response {}", packet.id);
+                    if !tx.is_some_and(|tx| tx.send(packet).is_ok()) {
+                        info!("nothing waits for the bundle check response {id}");
                     }
                 }
                 // Add a service on packet
@@ -219,7 +220,7 @@ fn unpack_sender_for_bundle(packet: ResponseSenderForBundle) -> (Vec<ClaSenderTa
 
 /// Asks the external router whether a received bundle may be accepted. None if there is no
 /// answer, e.g., because no router is connected.
-pub async fn accept_bundle(data: Vec<u8>) -> Option<bool> {
+pub async fn accept_bundle(data: Vec<u8>) -> Option<ResponseBundleCheck> {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
     if CONNECTION.lock().unwrap().is_none() {

@@ -1,3 +1,4 @@
+use crate::cla::TransferRefused;
 use crate::core::application_agent::SimpleApplicationAgent;
 use crate::core::bpsec::{self, ProcessingStep, Verdict};
 use crate::core::bundlepack::*;
@@ -216,8 +217,12 @@ pub async fn receive_store(mut bndl: Bundle) -> Result<Option<BundlePack>> {
     let check = CONFIG.lock().check_received_bundles;
     if check {
         match accept_bundle(bndl.to_cbor()).await {
-            Some(true) => {}
-            Some(false) => bail!(NotAcceptable(format!(
+            Some(answer) if answer.accept => {}
+            Some(answer) if answer.retry => bail!(
+                "bundle {} was not accepted by the external router for now",
+                bndl.id()
+            ),
+            Some(_) => bail!(NotAcceptable(format!(
                 "bundle {} was not accepted by the external router",
                 bndl.id()
             ))),
@@ -554,9 +559,13 @@ pub async fn forward(mut bp: BundlePack) -> Result<()> {
                     debug!("Error while transferring bundle {}: {}", bpid, err);
 
                     let next_hop = n.next_hop.node().unwrap_or_default();
-                    if let Err(err) =
-                        routing_notify(RoutingNotifcation::SendingFailed(bpid, next_hop.clone()))
-                            .await
+                    let refused = err.downcast_ref().map(|TransferRefused(reason)| *reason);
+                    if let Err(err) = routing_notify(RoutingNotifcation::SendingFailed(
+                        bpid,
+                        next_hop.clone(),
+                        refused,
+                    ))
+                    .await
                     {
                         error!("Error while sending failed notification: {}", err);
                     }

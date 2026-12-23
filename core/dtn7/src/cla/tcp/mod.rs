@@ -549,7 +549,10 @@ impl TcpSession {
                     if refuse_data.tid != self.last_tid {
                         return Err(TcpSessionError::Protocol(packet).into());
                     }
-                    if response.send(TransferResult::Failure).is_err() {
+                    if response
+                        .send(TransferResult::Refused(refuse_data.reason as u8))
+                        .is_err()
+                    {
                         error!("Failed to send response");
                         return Err(TcpSessionError::Protocol(packet).into());
                     }

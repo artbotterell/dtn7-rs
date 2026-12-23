@@ -26,7 +26,8 @@ use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug)]
 pub enum RoutingNotifcation {
-    SendingFailed(BundleID, String),
+    /// Bundle, next hop, and the TCPCLv4 reason code if the next hop refused the bundle.
+    SendingFailed(BundleID, String, Option<u8>),
     SendingSucceeded(BundleID, String),
     IncomingBundle(Bundle),
     IncomingBundleWithoutPreviousNode(BundleID, String),

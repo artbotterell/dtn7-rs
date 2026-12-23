@@ -104,7 +104,7 @@ impl RoutingAgent for SprayAndWaitRoutingAgent {
 
 fn handle_notification(core: &mut SprayAndWaitRoutingAgentCore, notification: RoutingNotifcation) {
     match notification {
-        RoutingNotifcation::SendingFailed(bid, next_hop_node_name) => {
+        RoutingNotifcation::SendingFailed(bid, next_hop_node_name, _) => {
             // If a transmission fails we have to remove the node from the list of already received nodes
             // and increase the number of remaining copies again.
             // Direct deliveries do not consume a copy and are not listed, so nothing is
@@ -257,7 +257,7 @@ mod tests {
         let mut core = core_with("bid", 0, &["node2", "node20", "node3"]);
         handle_notification(
             &mut core,
-            RoutingNotifcation::SendingFailed("bid".into(), "node2".into()),
+            RoutingNotifcation::SendingFailed("bid".into(), "node2".into(), None),
         );
         let meta = &core.history["bid"];
         assert_eq!(meta.nodes, vec!["node20", "node3"]);
@@ -270,7 +270,7 @@ mod tests {
         let mut core = core_with("bid", 0, &["node3"]);
         handle_notification(
             &mut core,
-            RoutingNotifcation::SendingFailed("bid".into(), "node2".into()),
+            RoutingNotifcation::SendingFailed("bid".into(), "node2".into(), None),
         );
         let meta = &core.history["bid"];
         assert_eq!(meta.nodes, vec!["node3"]);

@@ -40,7 +40,14 @@ init_cla_subsystem!();
 pub enum TransferResult {
     Successful,
     Failure,
+    /// The peer refused the bundle, with this TCPCLv4 reason code (RFC 9174, 5.2.4).
+    Refused(u8),
 }
+
+/// The error of `ClaSenderTask::transfer` for a bundle the peer refused.
+#[derive(Debug, thiserror::Error)]
+#[error("bundle refused by peer, reason code {0}")]
+pub struct TransferRefused(pub u8);
 
 #[derive(Debug)]
 pub enum ClaCmd {
@@ -73,13 +80,14 @@ impl ClaSenderTask {
         let (reply_tx, reply_rx) = oneshot::channel();
         let cmd = ClaCmd::Transfer(self.dest.clone(), ready, reply_tx);
         self.tx.send(cmd).await?;
-        if reply_rx.await? == TransferResult::Failure {
-            return Err(anyhow::anyhow!(
+        match reply_rx.await? {
+            TransferResult::Successful => Ok(()),
+            TransferResult::Failure => Err(anyhow::anyhow!(
                 "CLA {} failed to send bundle",
                 self.cla_name
-            ));
+            )),
+            TransferResult::Refused(reason) => Err(TransferRefused(reason).into()),
         }
-        Ok(())
     }
 }
 

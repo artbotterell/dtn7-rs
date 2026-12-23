@@ -116,7 +116,7 @@ fn load_routes(routes_file: &str) -> Option<Vec<StaticRouteEntry>> {
 async fn handle_routing_notification(notification: RoutingNotifcation) {
     debug!("Received notification: {:?}", notification);
     match notification {
-        RoutingNotifcation::SendingFailed(bid, cla_sender) => {
+        RoutingNotifcation::SendingFailed(bid, cla_sender, _) => {
             debug!("Sending failed for bundle {} on CLA {}", bid, cla_sender);
         }
         RoutingNotifcation::SendingSucceeded(bid, cla_sender) => {

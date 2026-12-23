@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
 struct Node {
     child: Child,
     web: u16,
@@ -219,4 +222,80 @@ async fn received_bundles_need_the_routers_consent() {
     let count: Vec<usize> = sent.iter().map(times_asked).collect();
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(count, sent.iter().map(times_asked).collect::<Vec<_>>());
+}
+
+/// Connects to a node as its external router.
+async fn router(node: &Node) -> Socket {
+    let url = format!("ws://127.0.0.1:{}/ws/erouting", node.web);
+    connect_async(url).await.unwrap().0
+}
+
+/// The next packet of this type.
+async fn packet(ws: &mut Socket, kind: &str) -> Value {
+    let wait = async {
+        loop {
+            let msg = ws.next().await.unwrap().unwrap();
+            match serde_json::from_str::<Value>(msg.to_text().unwrap()) {
+                Ok(packet) if packet["type"] == kind => return packet,
+                _ => {}
+            }
+        }
+    };
+    let packet = tokio::time::timeout(Duration::from_secs(10), wait).await;
+    packet.unwrap_or_else(|_| panic!("no {kind}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sending_router_learns_why_a_bundle_was_refused() {
+    let tcp = free_port();
+    let receiver_cla = format!("tcp:port={tcp}");
+    let sender_cla = format!("tcp:port={}", free_port());
+    let mut args = vec!["--check-received-bundles", "-r", "external", "-C"];
+    args.push(&receiver_cla);
+    let receiver = Node::start("receiver", &args);
+    let sender = Node::start("sender", &["-r", "external", "-C", &sender_cla]);
+    let (mut to, mut from) = (router(&receiver).await, router(&sender).await);
+
+    sender.post("/send?dst=dtn://receiver/inbox", b"small");
+    let answers = [
+        (json!({"accept": false}), Some(4)),
+        (json!({"accept": false, "retry": true}), Some(0)),
+        (json!({"accept": true}), None),
+    ];
+    for (mut answer, refused) in answers {
+        let offer = packet(&mut from, "RequestSenderForBundle").await;
+        let hop = json!({
+            "type": "ResponseSenderForBundle", "bp": offer["bp"], "delete_afterwards": true,
+            "clas": [{
+                "remote": {"Ip": "127.0.0.1"}, "port": tcp, "agent": "tcp",
+                "next_hop": serde_json::to_value(EndpointID::try_from("dtn://receiver/").unwrap()).unwrap(),
+            }],
+        });
+        from.send(Message::Text(hop.to_string())).await.unwrap();
+        answer["type"] = "ResponseBundleCheck".into();
+        answer["id"] = packet(&mut to, "RequestBundleCheck").await["id"].clone();
+        to.send(Message::Text(answer.to_string())).await.unwrap();
+        match refused {
+            Some(reason) => {
+                let failed = packet(&mut from, "SendingFailed").await;
+                assert_eq!(failed["refused"], reason);
+            }
+            None => drop(packet(&mut from, "SendingSucceeded").await),
+        }
+    }
+
+    // a peer that cannot be reached did not refuse anything
+    drop(receiver);
+    sender.post("/send?dst=dtn://receiver/inbox", b"lost");
+    let offer = packet(&mut from, "RequestSenderForBundle").await;
+    let hop = json!({
+        "type": "ResponseSenderForBundle", "bp": offer["bp"], "delete_afterwards": true,
+        "clas": [{
+            "remote": {"Ip": "127.0.0.1"}, "port": free_port(), "agent": "tcp",
+            "next_hop": serde_json::to_value(EndpointID::try_from("dtn://receiver/").unwrap()).unwrap(),
+        }],
+    });
+    from.send(Message::Text(hop.to_string())).await.unwrap();
+    let failed = packet(&mut from, "SendingFailed").await;
+    assert_eq!(failed.get("refused"), None);
 }
