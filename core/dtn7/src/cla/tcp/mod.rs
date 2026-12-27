@@ -17,7 +17,7 @@ use thiserror::Error;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::SendError;
-use tokio::sync::oneshot::{self, Sender};
+use tokio::sync::oneshot::Sender;
 use tokio::sync::Mutex;
 use tokio::time::{self};
 //use std::net::TcpStream;
@@ -49,7 +49,9 @@ use tokio::time::Duration;
     A third TcpSession task maintains session state and sends/receives bundles. TcpConvergenceLayer communicates via channels with TcpSession.
 */
 
-type SessionMap = HashMap<SocketAddr, mpsc::Sender<(ByteBuffer, oneshot::Sender<TransferResult>)>>;
+/// A bundle to send, where the result goes, and the node it is for, if it may go to no other.
+type Outgoing = (ByteBuffer, Sender<TransferResult>, Option<EndpointID>);
+type SessionMap = HashMap<SocketAddr, mpsc::Sender<Outgoing>>;
 
 const KEEPALIVE: u16 = 30;
 const SEGMENT_MRU: u64 = 64000;
@@ -98,7 +100,7 @@ struct TcpSession {
     remote_session_data: SessInitData,
     local_session_data: SessInitData,
     last_tid: u64,
-    rx_session_queue: mpsc::Receiver<(Vec<u8>, Sender<TransferResult>)>,
+    rx_session_queue: mpsc::Receiver<Outgoing>,
 }
 
 enum ReceiveState {
@@ -209,8 +211,16 @@ impl TcpSession {
                 }
                 queue_bundle = self.rx_session_queue.recv(), if matches!(state.1, SendState::Idle) => {
                     match queue_bundle {
-                        Some(bundle) => {
-                            match self.send(bundle).await {
+                        Some((_, tx_result, Some(expected))) if !self.is_with(&expected) => {
+                            warn!(
+                                "Expected {} at {}, but {} is there",
+                                expected, self.addr, self.remote_session_data.node_id
+                            );
+                            let _ = tx_result.send(TransferResult::Failure);
+                            state = self.terminate_session(SessTermReasonCode::ContactFailure).await;
+                        }
+                        Some((bundle, tx_result, _)) => {
+                            match self.send((bundle, tx_result)).await {
                                 Err(err) => {
                                     error!("error while sending: {:?}", err);
                                     state = (ReceiveState::Terminated, SendState::Terminated);
@@ -248,6 +258,14 @@ impl TcpSession {
         }
         reader_task.abort();
     }
+    /// Whether the node at the other end is `expected`.
+    fn is_with(&self, expected: &EndpointID) -> bool {
+        let remote = EndpointID::try_from(self.remote_session_data.node_id.as_ref()).ok();
+        let remote = remote.and_then(|eid| eid.node());
+        let expected = expected.node();
+        remote.is_some() && remote.map(|n| n.to_lowercase()) == expected.map(|n| n.to_lowercase())
+    }
+
     async fn terminate_session(&mut self, reason: SessTermReasonCode) -> (ReceiveState, SendState) {
         if let Err(err) = TcpClPacket::SessTerm(SessTermData {
             flags: SessTermFlags::empty(),
@@ -719,7 +737,7 @@ impl TcpConnection {
     /// Establish a tcp session on this connection and insert it into a session list.
     async fn connect(
         mut self,
-        rx_session_queue: mpsc::Receiver<(Vec<u8>, Sender<TransferResult>)>,
+        rx_session_queue: mpsc::Receiver<Outgoing>,
         active: bool,
     ) -> anyhow::Result<()> {
         // Phase 1
@@ -806,9 +824,7 @@ impl Listener {
                     };
                     // establish session and insert into shared session list
                     let (tx_session_queue, rx_session_queue) =
-                        mpsc::channel::<(ByteBuffer, oneshot::Sender<TransferResult>)>(
-                            INTERNAL_CHANNEL_BUFFER,
-                        );
+                        mpsc::channel::<Outgoing>(INTERNAL_CHANNEL_BUFFER);
                     (*TCP_CONNECTIONS.lock().await).insert(addr, tx_session_queue);
                     tokio::spawn(async move {
                         if let Err(err) = connection.connect(rx_session_queue, false).await {
@@ -830,15 +846,41 @@ async fn tcp_send_bundles(
     refuse_existing_bundles: bool,
     transfer_mru: u64,
     reply: Sender<TransferResult>,
+    expected: Option<EndpointID>,
 ) -> anyhow::Result<()> {
-    let addr = match super::resolve_destination(&dest).await {
-        Ok(addr) => addr,
-        Err(err) => {
-            let _ = reply.send(TransferResult::Failure);
-            return Err(err);
+    let mut last = anyhow::anyhow!("no address found for {}", dest);
+    match super::resolve_all(&dest).await {
+        Ok(mut addrs) => {
+            {
+                let sessions = TCP_CONNECTIONS.lock().await;
+                addrs.sort_by_key(|a| sessions.get(a).is_none_or(|s| s.is_closed()));
+            }
+            for addr in addrs {
+                match session_to(addr, refuse_existing_bundles, transfer_mru).await {
+                    Ok(sender) => {
+                        debug!("Sending bundle to {}", addr);
+                        // then push bundles to channel
+                        sender.send((bundle, reply, expected)).await?;
+                        return Ok(());
+                    }
+                    Err(err) => last = err,
+                }
+            }
         }
-    };
+        Err(err) => last = err,
+    }
+    if let Err(e) = reply.send(TransferResult::Failure) {
+        error!("Failed to send reply to internal sender channel: {:?}", e);
+    }
+    Err(last)
+}
 
+/// The queue of the session with `addr`, which is started if there is none.
+async fn session_to(
+    addr: SocketAddr,
+    refuse_existing_bundles: bool,
+    transfer_mru: u64,
+) -> anyhow::Result<mpsc::Sender<Outgoing>> {
     debug!("Locking connection for {}", addr);
     let (sender, receiver) = {
         let mut lock = TCP_CONNECTIONS.lock().await;
@@ -849,17 +891,13 @@ async fn tcp_send_bundles(
             } else {
                 lock.remove(&addr);
                 let (tx_session_queue, rx_session_queue) =
-                    mpsc::channel::<(ByteBuffer, oneshot::Sender<TransferResult>)>(
-                        INTERNAL_CHANNEL_BUFFER,
-                    );
+                    mpsc::channel::<Outgoing>(INTERNAL_CHANNEL_BUFFER);
                 (*lock).insert(addr, tx_session_queue.clone());
                 (tx_session_queue, Some(rx_session_queue))
             }
         } else {
-            let (tx_session_queue, rx_session_queue) = mpsc::channel::<(
-                ByteBuffer,
-                oneshot::Sender<TransferResult>,
-            )>(INTERNAL_CHANNEL_BUFFER);
+            let (tx_session_queue, rx_session_queue) =
+                mpsc::channel::<Outgoing>(INTERNAL_CHANNEL_BUFFER);
             (*lock).insert(addr, tx_session_queue.clone());
             (tx_session_queue, Some(rx_session_queue))
         }
@@ -884,24 +922,15 @@ async fn tcp_send_bundles(
                 tokio::spawn(connection.connect(rx_session_queue, true));
             }
             Ok(Err(_)) => {
-                if let Err(e) = reply.send(TransferResult::Failure) {
-                    error!("Failed to send reply to internal sender channel: {:?}", e);
-                }
                 bail!("Couldn't connect to {}", addr);
             }
             Err(_) => {
-                if let Err(e) = reply.send(TransferResult::Failure) {
-                    error!("Failed to send reply to internal sender channel: {:?}", e);
-                }
                 bail!("Timeout connecting to {}", addr);
             }
         }
     }
 
-    debug!("Sending bundle to {}", addr);
-    // then push bundles to channel
-    sender.send((bundle, reply)).await?;
-    Ok(())
+    Ok(sender)
 }
 
 impl TcpConvergenceLayer {
@@ -936,7 +965,7 @@ impl TcpConvergenceLayer {
         tokio::spawn(async move {
             while let Some(cmd) = rx.recv().await {
                 match cmd {
-                    super::ClaCmd::Transfer(remote, data, reply) => {
+                    super::ClaCmd::Transfer(remote, data, reply, expected) => {
                         debug!(
                             "TcpConvergenceLayer: received transfer command for {}",
                             remote
@@ -948,6 +977,7 @@ impl TcpConvergenceLayer {
                                 refuse_existing_bundles,
                                 transfer_mru,
                                 reply,
+                                expected,
                             )
                             .await
                             {
@@ -1196,10 +1226,11 @@ mod tests {
 mod session_tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+    use tokio::sync::oneshot;
     use tokio::task::JoinHandle;
 
     type FakePeer = (BufReader<OwnedReadHalf>, BufWriter<OwnedWriteHalf>);
-    type SessionQueue = mpsc::Sender<(ByteBuffer, oneshot::Sender<TransferResult>)>;
+    type SessionQueue = mpsc::Sender<Outgoing>;
 
     /// Starts an active session against a fake peer which announces the given parameters.
     async fn start_session(
@@ -1301,6 +1332,45 @@ mod session_tests {
     }
 
     #[tokio::test]
+    async fn bundle_goes_only_to_the_expected_node() {
+        let eid = |s: &str| Some(EndpointID::try_from(s).unwrap());
+        let ((mut reader, _writer), queue, session) = start_session(30, 64000, "dtn://Peer/").await;
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let bundle = b"outgoing".to_vec();
+        queue
+            .send((bundle.clone(), reply_tx, eid("dtn://peer/")))
+            .await
+            .unwrap();
+        expect_packet(&mut reader, |p| matches!(p, TcpClPacket::XferSeg(_))).await;
+        session.abort();
+
+        let ((mut reader, _writer), queue, session) =
+            start_session(30, 64000, "dtn://other/").await;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        queue
+            .send((bundle, reply_tx, eid("dtn://peer/")))
+            .await
+            .unwrap();
+        assert!(matches!(reply_rx.await.unwrap(), TransferResult::Failure));
+        // the session ends without a byte of the bundle
+        let packet = TcpClPacket::read(&mut reader).await.unwrap();
+        assert!(matches!(packet, TcpClPacket::SessTerm(_)), "{:?}", packet);
+        assert!(session_result(session).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn every_address_of_a_host_name_is_tried() {
+        // localhost is ::1 too on most systems, and nobody listens there
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest = format!("localhost:{}", listener.local_addr().unwrap().port());
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        tcp_send_bundles(dest, vec![1], false, DEFAULT_TRANSFER_MRU, reply_tx, None)
+            .await
+            .unwrap();
+        listener.accept().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn outgoing_bundle_does_not_corrupt_partially_read_packet() {
         let ((mut reader, mut writer), queue, session) =
             start_session(30, 64000, "dtn://peer/").await;
@@ -1324,7 +1394,10 @@ mod session_tests {
 
         // queue an outgoing bundle while the incoming packet is only partially received
         let (reply_tx, _reply_rx) = oneshot::channel();
-        queue.send((b"outgoing".to_vec(), reply_tx)).await.unwrap();
+        queue
+            .send((b"outgoing".to_vec(), reply_tx, None))
+            .await
+            .unwrap();
         time::sleep(Duration::from_millis(100)).await;
 
         // now complete the incoming segment
@@ -1474,7 +1547,7 @@ mod session_tests {
             start_session_with_mru(30, 64000, "dtn://peer/", DEFAULT_TRANSFER_MRU, 10).await;
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        queue.send((vec![0x42; 20], reply_tx)).await.unwrap();
+        queue.send((vec![0x42; 20], reply_tx, None)).await.unwrap();
         let result = time::timeout(Duration::from_secs(3), reply_rx)
             .await
             .expect("no transfer result")
@@ -1483,7 +1556,7 @@ mod session_tests {
 
         // the oversized bundle must not have been sent, a fitting one is
         let (reply_tx, _reply_rx) = oneshot::channel();
-        queue.send((vec![0x42; 5], reply_tx)).await.unwrap();
+        queue.send((vec![0x42; 5], reply_tx, None)).await.unwrap();
         let packet = time::timeout(Duration::from_secs(3), TcpClPacket::read(&mut reader))
             .await
             .expect("timed out waiting for segment")

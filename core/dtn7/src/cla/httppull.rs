@@ -168,7 +168,7 @@ impl HttpPullConvergenceLayer {
         tokio::spawn(async move {
             while let Some(cmd) = rx.recv().await {
                 match cmd {
-                    super::ClaCmd::Transfer(remote, _, reply) => {
+                    super::ClaCmd::Transfer(remote, _, reply, _) => {
                         debug!(
                             "HttpPullConvergenceLayer: received transfer command for {}",
                             remote

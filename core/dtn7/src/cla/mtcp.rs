@@ -283,7 +283,7 @@ impl MtcpConvergenceLayer {
         tokio::spawn(async move {
             while let Some(cmd) = rx.recv().await {
                 match cmd {
-                    super::ClaCmd::Transfer(remote, data, reply) => {
+                    super::ClaCmd::Transfer(remote, data, reply, _) => {
                         debug!(
                             "MtcpConvergenceLayer: received transfer command for {}",
                             remote

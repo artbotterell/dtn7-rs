@@ -208,6 +208,7 @@ fn unpack_sender_for_bundle(packet: ResponseSenderForBundle) -> (Vec<ClaSenderTa
                             cla_name: cla_instance.name().into(),
                             next_hop: sender.next_hop.clone(),
                             blocks: sender.blocks.clone(),
+                            only_next_hop: true,
                         });
                     }
                 }

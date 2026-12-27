@@ -75,7 +75,7 @@ impl HttpConvergenceLayer {
 
             while let Some(cmd) = rx.recv().await {
                 match cmd {
-                    super::ClaCmd::Transfer(remote, ready, reply) => {
+                    super::ClaCmd::Transfer(remote, ready, reply, _) => {
                         debug!(
                             "HttpConvergenceLayer: received transfer command for {}",
                             remote

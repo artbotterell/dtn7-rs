@@ -51,18 +51,33 @@ pub struct TransferRefused(pub u8);
 
 #[derive(Debug)]
 pub enum ClaCmd {
-    Transfer(String, ByteBuffer, oneshot::Sender<TransferResult>),
+    /// Destination, encoded bundle, where the result goes, and the node that has to be at the
+    /// destination, if the sender insists on one. Only the TCP CLA learns who is there.
+    Transfer(
+        String,
+        ByteBuffer,
+        oneshot::Sender<TransferResult>,
+        Option<EndpointID>,
+    ),
     Shutdown,
 }
 
 /// Resolves a transfer destination such as "10.0.0.1:4556", "[fe80::1]:4556" or
 /// "node1.example.org:4556" to a socket address.
 pub async fn resolve_destination(dest: &str) -> Result<SocketAddr> {
-    tokio::net::lookup_host(dest)
+    resolve_all(dest)
+        .await?
+        .first()
+        .copied()
+        .with_context(|| format!("no address found for {}", dest))
+}
+
+/// All addresses of a transfer destination. A host name can have several.
+pub async fn resolve_all(dest: &str) -> Result<Vec<SocketAddr>> {
+    Ok(tokio::net::lookup_host(dest)
         .await
         .with_context(|| format!("could not resolve {}", dest))?
-        .next()
-        .with_context(|| format!("no address found for {}", dest))
+        .collect())
 }
 
 #[derive(Debug, Clone)]
@@ -73,12 +88,19 @@ pub struct ClaSenderTask {
     pub next_hop: EndpointID,
     /// Extension blocks to set in the copy sent to this hop, chosen by an external router.
     pub blocks: Vec<crate::routing::erouting::BlockUpdate>,
+    /// Send only if the node at `dest` is `next_hop`.
+    pub only_next_hop: bool,
 }
 
 impl ClaSenderTask {
     pub async fn transfer(&self, ready: ByteBuffer) -> Result<()> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let cmd = ClaCmd::Transfer(self.dest.clone(), ready, reply_tx);
+        let cmd = ClaCmd::Transfer(
+            self.dest.clone(),
+            ready,
+            reply_tx,
+            self.only_next_hop.then(|| self.next_hop.clone()),
+        );
         self.tx.send(cmd).await?;
         match reply_rx.await? {
             TransferResult::Successful => Ok(()),

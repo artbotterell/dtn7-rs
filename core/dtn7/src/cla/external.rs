@@ -37,7 +37,7 @@ impl ExternalConvergenceLayer {
         tokio::spawn(async move {
             while let Some(cmd) = rx.recv().await {
                 match cmd {
-                    super::ClaCmd::Transfer(dest, ready, reply) => {
+                    super::ClaCmd::Transfer(dest, ready, reply, _) => {
                         if !discovery_only {
                             let name = task_name.clone();
                             tokio::spawn(async move {

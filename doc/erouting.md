@@ -228,7 +228,7 @@ The ``ResponseSenderForBundle`` as the name suggests is the response to a ``Requ
   - ``remote``: The remote address
   - ``port``(optional): Port for the CLA
   - ``agent``: Name of the CLA
-  - ``next_hop``: EndpointID of the next hop (e.g. the node where the bundle should be sent to)
+  - ``next_hop``: EndpointID of the next hop (e.g. the node where the bundle should be sent to). The TCP CLA sends the bundle only if this node is at the remote address, going by the node ID it gives when the session starts; otherwise it closes the session, and the transfer fails
   - ``blocks``(optional): Extension blocks to set in the copy sent to this hop, each with a ``block_type`` and its ``data`` as an array of byte values. The data replaces that of the bundle's block of this type, or a new block is added. The stored bundle does not change. Block types dtnd processes itself (payload, previous node, bundle age, hop count, BPSec) are ignored. Replacing a block covered by a BIB from another node makes that BIB invalid.
 
 ```json
