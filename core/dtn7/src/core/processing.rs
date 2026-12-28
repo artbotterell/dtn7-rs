@@ -205,6 +205,11 @@ pub async fn receive(bndl: Bundle) -> Result<()> {
 #[error("{0}")]
 pub struct NotAcceptable(pub String);
 
+/// As [`NotAcceptable`], but only because of this node's own rules.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct AgainstPolicy(pub String);
+
 /// The part of `receive` up to storing the bundle. Returns the BundlePack to dispatch, or None
 /// if there is nothing to dispatch (already known, or deleted under policy). Once this returns
 /// Ok, dtnd is responsible for the bundle.
@@ -222,6 +227,10 @@ pub async fn receive_store(mut bndl: Bundle) -> Result<Option<BundlePack>> {
                 "bundle {} was not accepted by the external router for now",
                 bndl.id()
             ),
+            Some(answer) if answer.policy => bail!(AgainstPolicy(format!(
+                "this node's rules forbid bundle {}",
+                bndl.id()
+            ))),
             Some(_) => bail!(NotAcceptable(format!(
                 "bundle {} was not accepted by the external router",
                 bndl.id()

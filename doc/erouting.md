@@ -257,6 +257,7 @@ The response to a ``RequestBundleCheck`` packet.
 - ``id``: The ``id`` of the request
 - ``accept``: Whether to accept the bundle
 - ``retry``: Optional, default false. For a bundle that is not accepted: whether it may be accepted later
+- ``policy``: Optional, default false. For a bundle that is not accepted, now or later: whether only this node's own rules forbid it. Over TCPCL the peer gets reason code ``0xF0`` (RFC 9174 reserves it for private use) instead of "Not Acceptable"
 
 ```json
 {

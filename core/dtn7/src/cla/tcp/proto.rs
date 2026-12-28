@@ -85,6 +85,8 @@ pub(crate) enum XferRefuseReasonCode {
     NotAcceptable = 0x04,
     /// A failure processing the Transfer Extension Items has occurred.
     ExtensionFailure = 0x05,
+    /// The receiver's own rules forbid it to take this bundle, for good. From the range for private use (RFC 9174, 8.6).
+    AgainstPolicy = 0xF0,
 }
 
 bitflags! {

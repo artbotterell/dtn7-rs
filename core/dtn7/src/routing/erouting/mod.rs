@@ -142,6 +142,9 @@ pub struct ResponseBundleCheck {
     /// If not accepted: the same bundle may be accepted later.
     #[serde(default)]
     pub retry: bool,
+    /// If not accepted for good: nothing is wrong with the bundle, but this node's rules forbid it.
+    #[serde(default)]
+    pub policy: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

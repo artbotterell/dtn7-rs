@@ -22,7 +22,7 @@ use tokio::sync::Mutex;
 use tokio::time::{self};
 //use std::net::TcpStream;
 use super::tcp::proto::*;
-use crate::core::processing::NotAcceptable;
+use crate::core::processing::{AgainstPolicy, NotAcceptable};
 use crate::core::store::BundleStore;
 use crate::core::PeerType;
 use crate::{peers_add, peers_known, peers_touch, STORE};
@@ -330,6 +330,8 @@ impl TcpSession {
                 // NotAcceptable tells the sender not to retry (RFC 9174, 5.2.4)
                 let reason = if err.is::<NotAcceptable>() {
                     XferRefuseReasonCode::NotAcceptable
+                } else if err.is::<AgainstPolicy>() {
+                    XferRefuseReasonCode::AgainstPolicy
                 } else {
                     XferRefuseReasonCode::Unknown
                 };
